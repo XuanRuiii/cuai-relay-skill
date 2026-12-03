@@ -47,15 +47,10 @@ def download(release, parent):
         folder = Path(temporary)
         package = folder / release["archive"]
         print("正在下载固定版本发行包……", file=sys.stderr, flush=True)
-        if shutil.which("gh"):
-            subprocess.run(["gh", "release", "download", release["tag"], "--repo",
-                            release["repository"], "--pattern", release["archive"],
-                            "--dir", str(folder)], check=True)
-        else:
-            url = "https://github.com/{}/releases/download/{}/{}".format(
-                release["repository"], release["tag"], release["archive"])
-            with urllib.request.urlopen(url, timeout=60) as source, package.open("wb") as output:
-                shutil.copyfileobj(source, output)
+        url = "https://github.com/{}/releases/download/{}/{}".format(
+            release["repository"], release["tag"], release["archive"])
+        with urllib.request.urlopen(url, timeout=60) as source, package.open("wb") as output:
+            shutil.copyfileobj(source, output)
         verify(package, release)
         package.rename(dest)
     return dest

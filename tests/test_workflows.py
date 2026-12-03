@@ -181,6 +181,22 @@ class OnboardingTests(unittest.TestCase):
         state = json.loads((self.target / ".cuai-upstreams.json").read_text())
         self.assertNotIn(10, [x["group_id"] for x in state["connections"]])
         self.assertIn(10, [x["group_id"] for x in state["inactive_connections"]])
+        onboard.provision(self.api, self.target)
+        again = json.loads((self.target / ".cuai-upstreams.json").read_text())
+        self.assertIn(10, [x["group_id"] for x in again["inactive_connections"]])
+
+    def test_restored_group_retains_its_local_mapping(self):
+        onboard.provision(self.api, self.target)
+        path = self.target / ".cuai-upstreams.json"
+        state = json.loads(path.read_text())
+        state["connections"][0]["local_group_id"] = 99
+        path.write_text(json.dumps(state))
+        group = self.api.groups.pop(0)
+        onboard.provision(self.api, self.target)
+        self.api.groups.append(group)
+        onboard.provision(self.api, self.target)
+        restored = json.loads(path.read_text())
+        self.assertEqual(next(x for x in restored["connections"] if x["group_id"] == 10)["local_group_id"], 99)
 
     def test_redirect_is_rejected(self):
         self.assertIsNone(onboard.NoRedirect().redirect_request(

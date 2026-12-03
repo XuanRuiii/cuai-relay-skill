@@ -66,7 +66,7 @@ def provision(api, target):
         old = json.loads(output.read_text())
         if old["user_id"] != user_id or old["upstream"] != BASE:
             raise ValueError("已有号池配置属于其他 CUAI 用户，不能覆盖。")
-        previous = {x["group_id"]: x for x in old["connections"]}
+        previous = {x["group_id"]: x for x in old.get("inactive_connections", []) + old["connections"]}
     state["connections"] = list(previous.values())
     state["provision_complete"] = False
     groups = api.request("GET", "/api/v1/groups/available")

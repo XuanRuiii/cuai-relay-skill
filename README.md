@@ -42,7 +42,7 @@ gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy --agent codex --sc
 
 ## 发布与验证
 
-[v1.0.0 Release](https://github.com/XuanRuiii/cuai-relay-skill/releases/tag/v1.0.0) 提供 `cuai-relay-bound-2.0.0-comments1.zip`。技能固定其哈希，运行包版本仍为 2.0.0。
+当前技能版本为 v1.0.1。[v1.0.0 Release](https://github.com/XuanRuiii/cuai-relay-skill/releases/tag/v1.0.0) 提供 `cuai-relay-bound-2.0.0-comments1.zip`。技能固定其哈希，运行包版本仍为 2.0.0。
 
 [VALIDATION.md](VALIDATION.md) 列出本次真实验证范围。原发行包未完成 Docker 首次建库和真实模型调用验证，目标服务器仍需完成实际验收。
 
