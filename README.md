@@ -29,7 +29,7 @@ python3 <skill-dir>/scripts/deploy.py setup \
 
 ## 部署前提
 
-新站需要 Linux amd64 Docker Engine 和 Compose。发布维护者审查实际下游运行包的源码、编译产物、前端与运维文件，并固定版本与 SHA-256。旧完整包带有供应商地址线索，部署入口会拒绝已识别的旧包。
+新站需要 Python 3.9+、Linux amd64 Docker Engine 和 Compose。发布维护者审查实际下游运行包的源码、编译产物、前端与运维文件，并固定版本与 SHA-256。旧完整包带有供应商地址线索，部署入口会拒绝已识别的旧包。
 
 [验证记录](VALIDATION.md) 包含本版及此前预览的测试范围。
 

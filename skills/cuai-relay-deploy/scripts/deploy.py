@@ -60,7 +60,7 @@ def download_runtime(directory):
         with urllib.request.build_opener(RuntimeRedirect()).open(url, timeout=30) as response:
             with archive.open("xb") as output:
                 size = 0
-                while block := response.read(1024 * 1024):
+                for block in iter(lambda: response.read(1024 * 1024), b""):
                     size += len(block)
                     if size > RUNTIME_MAX_BYTES:
                         raise ValueError("官方运行包超过下载大小限制。")
@@ -247,6 +247,8 @@ def main():
         p.error("--archive and --sha256 are supported only by prepare, deploy and setup")
     if a.action != "setup" and (a.session_file or a.session_kind or a.auto_sync):
         p.error("--session-file, --session-kind and --auto-sync require setup")
+    if a.action == "setup" and sys.version_info < (3, 9):
+        p.error("setup 需要 Python 3.9 或更高版本")
     start = a.action in {"deploy", "setup"}
     try:
         if a.action == "doctor":

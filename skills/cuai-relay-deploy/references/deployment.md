@@ -4,7 +4,7 @@
 
 当前源码已有 `setup` 入口。自动下载要等维护者绑定经审查的 CUAI 专用 backend192 运行包，接入要等生产 CUAI v2 开放。当前两项均待就绪。
 
-就绪后，在有 Linux amd64 Docker Engine 和 Compose 的部署主机运行以下命令。将 `<skill-dir>` 换成 Skill 的安装目录。
+就绪后，在有 Python 3.9+、Linux amd64 Docker Engine 和 Compose 的部署主机运行以下命令。将 `<skill-dir>` 换成 Skill 的安装目录。
 
 ```sh
 python3 <skill-dir>/scripts/deploy.py setup \
