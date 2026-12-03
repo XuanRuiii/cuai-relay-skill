@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synchronize downstream-selected CUAI pools without importing CUAI prices."""
 import argparse
+import base64
 import datetime as dt
 import fcntl
 from getpass import getpass
@@ -20,13 +21,14 @@ import urllib.error
 from urllib.parse import urlencode, urlsplit
 import urllib.request
 
-from deploy import MARKER, read_env, base_url
+from deploy import BLOCKED_ARCHIVE_SHA256, MARKER, base_url, compose, installed, read_env
 from onboard import NoRedirect, save_private, BASE
 
 CATALOG_ROUTE = "/api/v2/relay/catalog"
 KEYS_ROUTE = "/api/v2/relay/keys/reconcile"
 USAGE_ROUTE = "/api/v2/relay/usage"
 STATUS_ROUTE = "/api/v2/relay/status"
+CATALOG_SETTING = "service_group_setting.catalog"
 SELECTION = "cuai-relay-pools.json"
 STATE = ".cuai-sync-state.json"
 AUTHORIZATION = ".cuai-sync-authorization.json"
@@ -371,6 +373,115 @@ def priced_models(group, offered):
     return [model for model in offered if model.lower() in priced]
 
 
+def initialize_public_catalog(target, groups_by_id, managed):
+    if not (target / MARKER).is_file():
+        # Manual installs own their catalog. Check the same identity index that
+        # customer Key creation uses before binding a managed connection.
+        try:
+            local_client(target).call("GET", "/api/v1/keys?page=1&page_size=1")
+        except RuntimeError:
+            raise RuntimeError("请在本站后台为号池保存公开名称和模型目录，再重新同步。") from None
+        return set()
+
+    marker, values = installed(target)
+    if marker.get("local_archive_verified") is not True or marker["release_sha256"] in BLOCKED_ARCHIVE_SHA256:
+        raise RuntimeError("站点缺少受支持的部署包校验记录，无法自动配置公开号池。")
+    if local_url(target).rstrip("/") != base_url(values):
+        raise RuntimeError("自动配置公开号池需要连接本 Compose 项目在 .env 中指定的本站入口。")
+    specification = {
+        "groups": {group_id: group["name"] for group_id, group in groups_by_id.items()},
+        "managed": {group_id: {"name": source["name"][:128].rstrip(), "platform": source["platform"],
+                              "models": [model["name"] for model in source["models"]]} if source else {}
+                    for group_id, source in managed.items()},
+    }
+    encoded = base64.b64encode(json.dumps(specification).encode()).decode("ascii")
+    # The password-login console is disabled on a fresh backend192. Initialize
+    # the same local catalog document as migration 253 without changing auth,
+    # credentials, access policy, routing or price cards.
+    sql = f"""
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '20s';
+LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE;
+DO $catalog$
+DECLARE
+    plan jsonb := convert_from(decode('{encoded}', 'base64'), 'UTF8')::jsonb;
+    original jsonb;
+    catalog jsonb;
+    native record;
+    entry jsonb;
+    spec jsonb;
+    public_id text;
+    seen text[] := ARRAY[]::text[];
+    changed bigint[] := ARRAY[]::bigint[];
+BEGIN
+    IF (SELECT COALESCE(jsonb_object_agg(id::text, name), '{{}}'::jsonb)
+        FROM groups WHERE deleted_at IS NULL) IS DISTINCT FROM plan->'groups' THEN
+        RAISE EXCEPTION 'CUAI relay local group inventory mismatch';
+    END IF;
+    SELECT NULLIF(value, '')::jsonb INTO original FROM settings WHERE key = '{CATALOG_SETTING}';
+    catalog := COALESCE(original, '{{}}'::jsonb);
+    IF jsonb_typeof(catalog) <> 'object' THEN
+        RAISE EXCEPTION 'CUAI relay catalog must be an object';
+    END IF;
+    FOR native IN SELECT id, name FROM groups WHERE deleted_at IS NULL ORDER BY id LOOP
+        entry := COALESCE(catalog->native.name, '{{}}'::jsonb);
+        spec := plan->'managed'->native.id::text;
+        IF jsonb_typeof(entry) <> 'object' THEN
+            RAISE EXCEPTION 'CUAI relay catalog entry must be an object';
+        END IF;
+        public_id := entry->>'public_id';
+        IF public_id IS NULL OR public_id !~ '^svc_[0-9a-f]{{24}}$' THEN
+            IF spec IS NULL AND native.name <> 'default' THEN
+                RAISE EXCEPTION 'CUAI relay needs identities for unmanaged groups';
+            END IF;
+            public_id := 'svc_' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 24);
+            entry := entry || jsonb_build_object('public_id', public_id);
+        END IF;
+        IF public_id = ANY(seen) THEN
+            RAISE EXCEPTION 'CUAI relay duplicate public identity';
+        END IF;
+        seen := array_append(seen, public_id);
+        IF COALESCE(btrim(entry->>'public_name'), '') = '' THEN
+            IF spec IS NULL AND native.name <> 'default' THEN
+                RAISE EXCEPTION 'CUAI relay needs names for unmanaged groups';
+            END IF;
+            entry := entry || jsonb_build_object('public_name',
+                COALESCE(spec->>'name', 'AI ' || upper(right(public_id, 4))));
+        END IF;
+        IF spec ? 'models' THEN
+            entry := jsonb_build_object('name', entry->>'public_name', 'platform', spec->'platform',
+                'pool_type', 'stable', 'catalog_models', spec->'models') || entry;
+        ELSIF native.name = 'default' AND NOT (catalog ? native.name) THEN
+            entry := entry || '{{"visible":false}}'::jsonb;
+        END IF;
+        IF catalog->native.name IS DISTINCT FROM entry THEN
+            catalog := jsonb_set(catalog, ARRAY[native.name], entry);
+            changed := array_append(changed, native.id);
+        END IF;
+    END LOOP;
+    IF catalog IS DISTINCT FROM original THEN
+        INSERT INTO settings(key, value, updated_at) VALUES ('{CATALOG_SETTING}', catalog::text, now())
+        ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at;
+    END IF;
+    PERFORM set_config('cuai.relay_catalog_changes', to_json(changed)::text, true);
+END
+$catalog$;
+SELECT current_setting('cuai.relay_catalog_changes');
+COMMIT;
+"""
+    command = compose(target, marker) + [
+        "exec", "-T", "postgres", "sh", "-ec",
+        'exec psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+    ]
+    result = subprocess.run(command, input=sql, text=True, capture_output=True, timeout=35)
+    if result.returncode:
+        if "CUAI relay needs" in result.stderr:
+            raise RuntimeError("请先在本站后台补齐已有手工号池的公开身份，再重新同步。")
+        raise RuntimeError("本站公开号池配置未完成，请核对 Compose 数据库和本地号池后重试。")
+    return set(json.loads(result.stdout))
+
+
 def ensure_local_group(local, groups_by_id, name, source, link, state_file, state):
     if link["group_id"] is None:
         group = next((item for item in groups_by_id.values() if item["name"] == name), None)
@@ -472,7 +583,8 @@ def import_snapshot(target, snapshot, local, at, state, selected, sources, keys)
         group_stopped = stop_local(local, groups_by_id, "groups", link, "group_id", "group_disabled_by_sync", state_file, state)
         account_stopped = stop_local(local, accounts_by_id, "accounts", link, "account_id", "disabled_by_sync", state_file, state)
         changed += bool(group_stopped or account_stopped)
-    for gid, key in keys.items():
+    prepared = {}
+    for gid in keys:
         source = sources[gid]
         name = managed_name(state["user_id"], gid)
         link = state["groups"].get(gid)
@@ -484,6 +596,20 @@ def import_snapshot(target, snapshot, local, at, state, selected, sources, keys)
             state["groups"][gid] = link
             save_private(state_file, state)
         group = ensure_local_group(local, groups_by_id, name, source, link, state_file, state)
+        prepared[gid] = (group, link, name, created)
+    initialized = set()
+    if prepared:
+        managed = {}
+        for gid, link in state["groups"].items():
+            group = groups_by_id.get(link["group_id"])
+            if group and group["name"] == managed_name(state["user_id"], gid):
+                # Older managed groups can still be missing an identity after
+                # deselection. Repair the index without giving them a listing.
+                managed[group["id"]] = sources[gid] if gid in prepared else None
+        initialized = initialize_public_catalog(target, groups_by_id, managed)
+    for gid, key in keys.items():
+        source = sources[gid]
+        group, link, name, created = prepared[gid]
         offered = [model["name"] for model in source["models"]]
         available = priced_models(group, offered)
         updates = {}
@@ -512,7 +638,7 @@ def import_snapshot(target, snapshot, local, at, state, selected, sources, keys)
             link["group_disabled_by_sync"] = False
         if available and (group["status"] != "active" or account["status"] != "active"):
             waiting.append(gid)
-        changed += bool(created or updates or account_changed or restore or stopped)
+        changed += bool(created or group["id"] in initialized or updates or account_changed or restore or stopped)
     state["last_success"] = at.isoformat()
     state["revision"] = snapshot["revision"]
     save_private(state_file, state)
@@ -633,7 +759,7 @@ def main():
             else:
                 result = synchronize(target)
             print(json.dumps(result, ensure_ascii=False), flush=True)
-        except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
             print("同步未完成：" + str(error), file=sys.stderr, flush=True)
             if a.action != "watch":
                 return 1

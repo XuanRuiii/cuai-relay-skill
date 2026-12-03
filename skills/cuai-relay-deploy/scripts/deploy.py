@@ -293,7 +293,7 @@ def main():
                 result["catalog"] = catalog(target)
                 if a.auto_sync:
                     result["auto_sync"] = install_service(target, 60)
-            except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
                 raise RuntimeError("本站已保留，一键配置未完成。解决问题后重复运行 setup。原因：" + str(error)) from None
         print(json.dumps(result, ensure_ascii=False))
         return 0

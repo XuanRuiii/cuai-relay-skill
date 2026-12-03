@@ -16,7 +16,9 @@ python3 <skill-dir>/scripts/sync.py preflight --target /opt/cuai-relay
 {"enabled":["svc_a1b2c3d4e5f6a1b2c3d4e5f6"]}
 ```
 
-4. 运行 `sync.py once --target /opt/cuai-relay`。Skill 只请求选中并仍有权限的号池 Key。在本站后台给新池配置本地价卡并启用，查看调整后的可售模型名单。修改选择文件后可立即运行 `once`，已取消的托管连接会停用。本地分组与售价记录保留。`connect` 可合并首次授权和同步。
+4. 运行 `sync.py once --target /opt/cuai-relay`。Skill 只请求选中并仍有权限的号池 Key。由 Skill 部署的站点会在本项目的 Compose 数据库中补齐新池的公开标识、名称和模型目录。站主在本站后台保存自己的价卡，运行 `once` 绑定连接，再启用号池。修改选择文件后可立即运行 `once`，已取消的托管连接会停用。本地分组、售价及已经配置的公开字段会保留。`connect` 可合并首次授权和同步。
+
+手工部署的站点通过自己的后台管理目录。先为新增号池和缺少公开身份的既有组保存公开资料，然后重跑 `once`。测试客户应能在本站选中已启用的公开号池并创建 API Key。
 
 `install-service` 默认间隔 60 秒，使用已有系统任务时可直接运行 `watch`。撤销安装授权会中止后续读取与建 Key，已签发的模型 Key 可在 CUAI 单独撤销。取消本站选中只改变本站连接，主站已签发的 Key 可在 CUAI 单独管理。
 

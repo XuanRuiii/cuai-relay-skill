@@ -62,6 +62,30 @@ class LocalAPI:
         raise AssertionError((method, path))
 
 
+class PublicCatalogTests(unittest.TestCase):
+    def test_manual_site_checks_existing_catalog_without_database_access(self):
+        with tempfile.TemporaryDirectory() as target, \
+                patch.object(sync, "local_client") as local, \
+                patch.object(sync.subprocess, "run") as run:
+            target = Path(target)
+            local.return_value.call.return_value = {"items": [], "total": 0}
+            self.assertEqual(sync.initialize_public_catalog(target, {1: {"name": "default"}},
+                                                            {1: public_pool()}), set())
+        local.assert_called_once_with(target)
+        local.return_value.call.assert_called_once_with("GET", "/api/v1/keys?page=1&page_size=1")
+        run.assert_not_called()
+
+    def test_manual_site_with_unavailable_catalog_stops_with_operator_action(self):
+        with tempfile.TemporaryDirectory() as target, \
+                patch.object(sync, "local_client") as local, \
+                patch.object(sync.subprocess, "run") as run:
+            local.return_value.call.side_effect = RuntimeError("GET /api/v1/keys: HTTP 503")
+            with self.assertRaisesRegex(RuntimeError, "保存公开名称和模型目录"):
+                sync.initialize_public_catalog(Path(target), {1: {"name": "default"}}, {1: public_pool()})
+        local.return_value.call.assert_called_once_with("GET", "/api/v1/keys?page=1&page_size=1")
+        run.assert_not_called()
+
+
 class SyncTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -72,6 +96,9 @@ class SyncTests(unittest.TestCase):
         self.keys = {"user_id": 42, "keys": [model_key()]}
         self.local = LocalAPI()
         self.at = dt.datetime(2026, 12, 3, 3, tzinfo=dt.timezone.utc)
+        public_catalog = patch.object(sync, "initialize_public_catalog", return_value=set())
+        self.initialize_public_catalog = public_catalog.start()
+        self.addCleanup(public_catalog.stop)
         self.select(POOL)
 
     def select(self, *ids):
@@ -200,6 +227,7 @@ class SyncTests(unittest.TestCase):
         remote.call.assert_called_once_with("GET", "/api/v2/relay/catalog")
         self.assertEqual(result["selected_groups"], [])
         self.assertEqual(self.local.writes, [])
+        self.initialize_public_catalog.assert_not_called()
 
     def test_only_selected_group_is_requested_and_prepared(self):
         self.authorize_fixture()
@@ -213,6 +241,78 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(self.local.groups), 1)
         self.assertEqual(self.local.groups[0]["status"], "inactive")
         self.assertEqual(self.local.accounts, [])
+
+    def test_prepares_hidden_default_and_selected_pool_catalog_inputs_before_model_binding(self):
+        self.local.groups.append({"id": 1, "name": "default", "platform": "openai", "status": "active"})
+
+        def initialize(target, groups, managed):
+            self.assertEqual(target, self.target)
+            self.assertEqual(groups[1]["name"], "default")
+            self.assertEqual(groups[1]["status"], "active")
+            self.assertEqual(groups[2]["status"], "inactive")
+            self.assertEqual(managed, {2: public_pool()})
+            self.assertEqual(self.local.accounts, [])
+            return {1, 2}
+
+        self.initialize_public_catalog.side_effect = initialize
+        result = self.run_sync()
+        self.initialize_public_catalog.assert_called_once()
+        self.assertEqual(result["waiting_for_local_activation"], [POOL])
+        self.assertEqual(result["updated_groups"], 1)
+
+    def test_backfills_existing_managed_pool_without_overwriting_local_prices(self):
+        self.run_sync()
+        group = self.activate_locally()
+        prices = copy.deepcopy(group["model_pricing"])
+        self.run_sync()
+        self.local.writes.clear()
+        self.initialize_public_catalog.reset_mock()
+        self.initialize_public_catalog.return_value = {group["id"]}
+
+        result = self.run_sync()
+
+        self.initialize_public_catalog.assert_called_once()
+        target, groups, managed = self.initialize_public_catalog.call_args.args
+        self.assertEqual(target, self.target)
+        self.assertEqual(groups[group["id"]]["status"], "active")
+        self.assertEqual(managed, {group["id"]: public_pool()})
+        self.assertEqual(result["updated_groups"], 1)
+        self.assertEqual(group["model_pricing"], prices)
+        self.assertEqual(self.local.writes, [])
+        self.assertEqual(len(self.local.accounts), 1)
+
+    def test_prepares_identity_for_previously_managed_deselected_pool_without_listing_it(self):
+        self.run_sync()
+        first_group_id = self.local.groups[0]["id"]
+        self.snapshot["groups"].append(public_pool(SECOND))
+        self.keys["keys"] = [model_key(SECOND, SECOND_KEY)]
+        self.select(SECOND)
+        self.initialize_public_catalog.reset_mock()
+
+        result = self.run_sync()
+
+        _, groups, managed = self.initialize_public_catalog.call_args.args
+        self.assertEqual(result["selected_groups"], [SECOND])
+        self.assertEqual(managed, {first_group_id: None, self.local.groups[1]["id"]: public_pool(SECOND)})
+        self.assertEqual(groups[first_group_id]["status"], "inactive")
+
+    def test_catalog_failure_stops_before_binding_or_reporting_success(self):
+        self.run_sync()
+        group = self.activate_locally()
+        previous_state = (self.target / sync.STATE).read_bytes()
+        self.local.writes.clear()
+        self.initialize_public_catalog.reset_mock()
+        self.initialize_public_catalog.side_effect = RuntimeError("catalog update failed")
+        self.snapshot["revision"] = "rev-2"
+
+        with self.assertRaisesRegex(RuntimeError, "catalog update failed"):
+            self.run_sync()
+
+        self.initialize_public_catalog.assert_called_once()
+        self.assertEqual(self.local.writes, [])
+        self.assertEqual(self.local.accounts, [])
+        self.assertEqual(group["status"], "active")
+        self.assertEqual((self.target / sync.STATE).read_bytes(), previous_state)
 
     def test_price_and_activation_are_local_and_new_models_need_a_local_price(self):
         run = self.run_sync()
@@ -293,9 +393,11 @@ class SyncTests(unittest.TestCase):
         self.run_sync()
         group = self.activate_locally()
         self.run_sync()
+        self.initialize_public_catalog.reset_mock()
         self.keys["keys"][0]["expires_at"] = "2025-01-01T00:00:00.123456789Z"
         self.run_sync()
         self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("inactive", "inactive"))
+        self.initialize_public_catalog.assert_not_called()
 
     def test_unselected_key_and_other_account_are_rejected_before_writes(self):
         self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
