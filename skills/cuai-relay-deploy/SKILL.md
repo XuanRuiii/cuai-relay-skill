@@ -1,6 +1,6 @@
 ---
 name: cuai-relay-deploy
-description: 部署 CUAI 专用下游中转站，并协助注册登录、为当前账号的可用号池创建访问 Key 和配置本站连接。用户要求 CUAI 中转站一键部署、下游建站或自动配置号池时使用。
+description: 部署 CUAI 下游中转站，完成本人账户授权，自动创建获授权号池的 Key，并持续同步模型上下架和采购价，保留本站销售系数。用户要求 CUAI 下游一键建站、同步号池价格或修复接入时使用。
 license: MIT
 ---
 
@@ -26,13 +26,28 @@ python3 <skill-dir>/scripts/deploy.py deploy \
 
 需要 Python 3.9+、Linux amd64 Docker Engine 和 Compose 插件。Docker 缺失时指出缺少的依赖；安装技能本身不授权安装系统服务或重启现有生产实例。
 
-## CUAI 开户与号池连接
+## CUAI 开户、授权与持续同步
 
-读取 [references/onboarding.md](references/onboarding.md)。首次注册或登录由下游本人完成邮箱验证、图形验证码及其启用的双因素验证。不要识别或代填图形验证码，也不要从其他账号提取会话。
+读取 [references/sync-api.md](references/sync-api.md)。首次注册可以填写用户提供的邮箱及基本资料，邮箱验证码、图形验证码及双因素验证交由本人完成。不得识别或代填图形验证码，也不从其他账号提取会话。
 
-登录后，使用该用户会话获取其可用号池。用户要求“全部号池”时表示全部**当前获授权且协议受发行包支持的号池**。每个号池创建独立的用户访问 Key，建立本站连接与映射；不读取 CUAI 的管理端供货账号或内部密钥。
+首次通过该用户自己的短期登录会话创建独立、可撤销的同步授权：
 
-相同安装实例和号池复用已有 Key 与连接，避免重跑时重复创建。使用 `scripts/onboard.py` 可列出并创建用户 Key；脚本不注册账号、不突破验证、不修改 CUAI 权限和余额。首次使用需提供自己的短期登录会话文件。主站账号密码不写入安装包。
+```sh
+python3 <skill-dir>/scripts/sync.py authorize --target /absolute/path/cuai-relay --session-file /private/session.json
+python3 <skill-dir>/scripts/sync.py once --target /absolute/path/cuai-relay
+```
+
+之后使用保存在目标主机的同步凭据，不再依赖网页登录态。授权包含读取本人目录与价卡、管理本安装生成的号池 Key；只读授权不能创建 Key。`全部号池` 指该采购账号当前获授权、可见且协议受发行包支持的号池。
+
+首次同步通过后，在用户已要求长期自动同步、且 Linux 目标具备 systemd/root 权限时执行：
+
+```sh
+python3 <skill-dir>/scripts/sync.py install-service --target /absolute/path/cuai-relay --interval 60
+```
+
+这会启动每 60 秒同步一次的服务。只在源快照完整时更新：新池/模型导入，撤销及下架停用，采购价更新；本站销售系数 S、展示倍率 D、客户余额与历史账单保留。说明同步是轮询传播，不是与 CUAI 价格变更同步提交。
+
+`sync.py` 要求 CUAI 与本站均部署本仓库 `server-patch/` 对应的 API。404 或版本不匹配时，明确报告哪一侧缺接口和所需版本，不假装普通模型 Key 能读整套采购价，不改用失效会话循环重试，也不要让下游泛泛转发询问给上游。旧版 `onboard.py` 只作为显式要求的一次性旧版配置工具。
 
 ## 验收与交付
 

@@ -8,3 +8,7 @@ __pycache__/
 .cuai-install.json
 .cuai-upstreams.json
 *session*.json
+.cuai-sync-authorization.json
+.cuai-sync-state.json
+.cuai-sync.lock
+.cuai-sync-runtime/

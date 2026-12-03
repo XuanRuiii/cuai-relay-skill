@@ -1,0 +1,967 @@
+--- /dev/null
++++ b/internal/handler/cuai_relay_handler.go
+@@ -0,0 +1,447 @@
++package handler
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"database/sql"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math"
++	"net/http"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/domain"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++)
++
++// CUAIRelayHandler exposes only the purchasing user's own retail contract.
++// It never exposes the operator's supplier accounts, credentials or cost ratios.
++type CUAIRelayHandler struct {
++	db      *sql.DB
++	keys    CUAIConsoleTokenStore
++	console *CUAIConsoleContractHandler
++}
++
++func NewCUAIRelayHandler(workspace *CUAIWorkspaceHandler, console *CUAIConsoleContractHandler) *CUAIRelayHandler {
++	return &CUAIRelayHandler{db: workspace.db, keys: workspace.keys, console: console}
++}
++
++type relayAuthorization struct {
++	ID         int64     `json:"id"`
++	UserID     int64     `json:"user_id"`
++	Name       string    `json:"name"`
++	ManageKeys bool      `json:"manage_keys"`
++	ExpiresAt  time.Time `json:"expires_at"`
++}
++
++func relayDigest(raw string) string {
++	sum := sha256.Sum256([]byte(raw))
++	return hex.EncodeToString(sum[:])
++}
++
++func relayFailure(c *gin.Context, code int, message string) {
++	c.Header("Cache-Control", "no-store")
++	c.JSON(code, gin.H{"code": code, "message": message})
++}
++
++func (h *CUAIRelayHandler) CreateAuthorization(c *gin.Context) {
++	user, ok := cuaiConsoleUserID(c)
++	if !ok {
++		relayFailure(c, 401, "Sign in to authorize a relay")
++		return
++	}
++	var req struct {
++		Name       string `json:"name"`
++		ManageKeys bool   `json:"manage_keys"`
++		ExpiresIn  int    `json:"expires_in_days"`
++	}
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
++	if c.ShouldBindJSON(&req) != nil || len(req.Name) < 1 || len(req.Name) > 80 ||
++		strings.TrimSpace(req.Name) != req.Name || req.ExpiresIn < 1 || req.ExpiresIn > 3650 {
++		relayFailure(c, 400, "Provide a name and expires_in_days between 1 and 3650")
++		return
++	}
++	random := make([]byte, 32)
++	if _, err := rand.Read(random); err != nil {
++		relayFailure(c, 503, "Credential generation unavailable")
++		return
++	}
++	raw := "cuai_sync_" + hex.EncodeToString(random)
++	expiry := time.Now().UTC().Add(time.Duration(req.ExpiresIn) * 24 * time.Hour)
++	var id int64
++	err := h.db.QueryRowContext(c.Request.Context(), `INSERT INTO cuai_relay_authorizations
++		(user_id,name,token_hash,manage_keys,expires_at) VALUES ($1,$2,$3,$4,$5)
++		ON CONFLICT (user_id,name) WHERE revoked_at IS NULL DO NOTHING RETURNING id`, user, req.Name, relayDigest(raw), req.ManageKeys, expiry).Scan(&id)
++	if errors.Is(err, sql.ErrNoRows) {
++		relayFailure(c, 409, "This installation name already exists; use its saved credential or revoke it first")
++		return
++	}
++	if err != nil {
++		relayFailure(c, 503, "Authorization could not be saved")
++		return
++	}
++	c.Header("Cache-Control", "no-store")
++	c.JSON(201, gin.H{"code": 0, "data": gin.H{"id": id, "token": raw, "expires_at": expiry, "manage_keys": req.ManageKeys}})
++}
++
++func (h *CUAIRelayHandler) ListAuthorizations(c *gin.Context) {
++	user, ok := cuaiConsoleUserID(c)
++	if !ok {
++		relayFailure(c, 401, "Sign in to view relay authorizations")
++		return
++	}
++	rows, err := h.db.QueryContext(c.Request.Context(), `SELECT id,name,manage_keys,expires_at FROM cuai_relay_authorizations WHERE user_id=$1 AND revoked_at IS NULL ORDER BY id`, user)
++	if err != nil {
++		relayFailure(c, 503, "Authorizations unavailable")
++		return
++	}
++	defer rows.Close()
++	items := []relayAuthorization{}
++	for rows.Next() {
++		value := relayAuthorization{UserID: user}
++		if rows.Scan(&value.ID, &value.Name, &value.ManageKeys, &value.ExpiresAt) != nil {
++			relayFailure(c, 503, "Authorizations unavailable")
++			return
++		}
++		items = append(items, value)
++	}
++	if rows.Err() != nil {
++		relayFailure(c, 503, "Authorizations unavailable")
++		return
++	}
++	c.Header("Cache-Control", "no-store")
++	c.JSON(200, gin.H{"code": 0, "data": items})
++}
++
++// Revocation stops delegated access immediately; issued model keys remain
++// independently visible/revocable in the user's existing key management page.
++func (h *CUAIRelayHandler) RevokeAuthorization(c *gin.Context) {
++	user, ok := cuaiConsoleUserID(c)
++	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
++	if !ok || err != nil || id < 1 {
++		relayFailure(c, 400, "Invalid authorization")
++		return
++	}
++	result, err := h.db.ExecContext(c.Request.Context(), `UPDATE cuai_relay_authorizations
++		SET revoked_at=NOW() WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL`, id, user)
++	if err != nil {
++		relayFailure(c, 503, "Revocation unavailable")
++		return
++	}
++	count, err := result.RowsAffected()
++	if err != nil {
++		relayFailure(c, 503, "Revocation unavailable")
++		return
++	}
++	if count == 0 {
++		relayFailure(c, 404, "Authorization not found")
++		return
++	}
++	c.JSON(200, gin.H{"code": 0, "data": gin.H{"revoked": true}})
++}
++
++func (h *CUAIRelayHandler) authorize(c *gin.Context, write bool) (relayAuthorization, string, bool) {
++	var auth relayAuthorization
++	raw := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
++	if !strings.HasPrefix(raw, "cuai_sync_") || len(raw) != 74 {
++		relayFailure(c, 401, "A delegated CUAI sync credential is required")
++		return auth, "", false
++	}
++	err := h.db.QueryRowContext(c.Request.Context(), `SELECT a.id,a.user_id,a.name,a.manage_keys,a.expires_at
++		FROM cuai_relay_authorizations a JOIN users u ON u.id=a.user_id
++		WHERE a.token_hash=$1 AND a.revoked_at IS NULL AND a.expires_at>NOW()
++		AND u.status='active' AND u.deleted_at IS NULL`, relayDigest(raw)).
++		Scan(&auth.ID, &auth.UserID, &auth.Name, &auth.ManageKeys, &auth.ExpiresAt)
++	if errors.Is(err, sql.ErrNoRows) {
++		relayFailure(c, 401, "Authorization expired, revoked or account disabled")
++		return auth, "", false
++	}
++	if err != nil {
++		relayFailure(c, 503, "Authorization service unavailable")
++		return auth, "", false
++	}
++	if write && !auth.ManageKeys {
++		relayFailure(c, 403, "This authorization is read-only")
++		return auth, "", false
++	}
++	c.Header("Cache-Control", "no-store")
++	return auth, raw, true
++}
++
++type relayModel struct {
++	Name    string                      `json:"name"`
++	Pricing service.ChannelModelPricing `json:"pricing"`
++	// Original customer settlement expressions retain rounding and raw-context
++	// semantics; these are retail rules, never supplier procurement metadata.
++	SettlementRules *service.CUAITokenPricing `json:"settlement_rules,omitempty"`
++}
++
++type relayGroup struct {
++	ID              int64        `json:"id"`
++	PublicID        string       `json:"public_id"`
++	Name            string       `json:"name"`
++	Platform        string       `json:"platform"`
++	SourceUpdatedAt time.Time    `json:"source_updated_at"`
++	Models          []relayModel `json:"models"`
++	PeakStart       string       `json:"peak_start,omitempty"`
++	PeakEnd         string       `json:"peak_end,omitempty"`
++	PeakMultiplier  float64      `json:"peak_multiplier"`
++	PeakTimezone    string       `json:"peak_timezone"`
++	PeakEnabled     bool         `json:"peak_enabled"`
++	LongContext     bool         `json:"long_context_pricing_enabled"`
++	AllowImages     bool         `json:"allow_image_generation"`
++	ImageCount      bool         `json:"image_count_billing"`
++}
++
++// relayPrice folds in this purchaser's standing rate, not the operator's costs.
++// Recurring schedules remain explicit for the subscriber to evaluate locally.
++func relayPrice(card service.ChannelModelPricing, rate float64) (service.ChannelModelPricing, error) {
++	if rate < 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
++		return card, fmt.Errorf("invalid purchaser rate")
++	}
++	out := card.Clone()
++	out.ID, out.ChannelID = 0, 0
++	out.CreatedAt, out.UpdatedAt = time.Time{}, time.Time{}
++	out.CUAITokenPricing, out.CUAIFixedPricing = nil, nil
++	scale := func(fields ...**float64) error {
++		for _, field := range fields {
++			if *field == nil {
++				continue
++			}
++			value := **field * rate
++			if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
++				return fmt.Errorf("invalid purchaser price")
++			}
++			*field = &value
++		}
++		return nil
++	}
++	if err := scale(&out.InputPrice, &out.OutputPrice, &out.CacheReadPrice, &out.CacheWritePrice,
++		&out.CacheWrite1hPrice, &out.ImageInputPrice, &out.ImageOutputPrice, &out.PerRequestPrice); err != nil {
++		return out, err
++	}
++	for i := range out.Intervals {
++		v := &out.Intervals[i]
++		v.ID, v.PricingID = 0, 0
++		v.CreatedAt, v.UpdatedAt = time.Time{}, time.Time{}
++		if err := scale(&v.InputPrice, &v.OutputPrice, &v.CacheReadPrice, &v.CacheWritePrice, &v.CacheWrite1hPrice, &v.PerRequestPrice); err != nil {
++			return out, err
++		}
++	}
++	return out, nil
++}
++
++func (h *CUAIRelayHandler) catalog(ctx context.Context, user int64) ([]relayGroup, error) {
++	groups, err := h.keys.GetAvailableGroups(ctx, user)
++	if err != nil {
++		return nil, err
++	}
++	rates, err := h.console.groups.GetUserGroupRates(ctx, user)
++	if err != nil {
++		return nil, err
++	}
++	metadata, _, err := h.console.pools.PoolCatalog(ctx)
++	if err != nil {
++		return nil, err
++	}
++	result := make([]relayGroup, 0, len(groups))
++	for _, group := range groups {
++		if !metadata[group.Name].visibleTo(user) {
++			continue
++		}
++		public, err := cuaiPublicGroupProjectionFor(group.Name, metadata[group.Name])
++		if err != nil {
++			return nil, err
++		}
++		protocol := group.Platform
++		if domain.UsesOpenAIGateway(group.Platform) {
++			protocol = service.PlatformOpenAI
++		}
++		rate := group.RateMultiplier
++		if personal, ok := rates[group.ID]; ok {
++			rate = personal
++		}
++		row := relayGroup{ID: group.ID, PublicID: public.ID, Name: public.Name, Platform: protocol,
++			SourceUpdatedAt: group.UpdatedAt, Models: []relayModel{}, PeakEnabled: group.PeakRateEnabled && group.IsSubscriptionType(),
++			PeakStart: group.PeakStart, PeakEnd: group.PeakEnd, PeakMultiplier: group.PeakRateMultiplier, PeakTimezone: timezone.Location().String(),
++			LongContext: group.LongContextPricingEnabled, AllowImages: group.AllowImageGeneration, ImageCount: group.ImageCountBilling}
++		seen := make(map[string]bool)
++		for _, card := range group.ModelPricing {
++			factor := rate
++			if card.BillingMode == service.BillingModeImage && group.ImageRateIndependent {
++				factor = group.ImageRateMultiplier
++			}
++			if card.BillingMode == service.BillingModeVideo && group.VideoRateIndependent {
++				factor = group.VideoRateMultiplier
++			}
++			pricing, err := relayPrice(card, factor)
++			if err != nil {
++				return nil, err
++			}
++			for _, model := range card.Models {
++				if seen[model] || !group.ModelAllowlist.Allows(model) || containsRelayModel(metadata[group.Name].HiddenModels, model) {
++					continue
++				}
++				seen[model] = true
++				one := pricing.Clone()
++				one.Models = []string{model}
++				one.Platform = protocol
++				row.Models = append(row.Models, relayModel{Name: model, Pricing: one, SettlementRules: card.CUAITokenPricing})
++			}
++		}
++		sort.Slice(row.Models, func(i, j int) bool { return row.Models[i].Name < row.Models[j].Name })
++		result = append(result, row)
++	}
++	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
++	return result, nil
++}
++
++func containsRelayModel(models []string, name string) bool {
++	for _, model := range models {
++		if model == name {
++			return true
++		}
++	}
++	return false
++}
++
++func (h *CUAIRelayHandler) Catalog(c *gin.Context) {
++	auth, _, ok := h.authorize(c, false)
++	if !ok {
++		return
++	}
++	groups, err := h.catalog(c.Request.Context(), auth.UserID)
++	if err != nil {
++		relayFailure(c, 503, "Complete purchaser catalog unavailable; retain the last valid snapshot")
++		return
++	}
++	payload := gin.H{"schema_version": 1, "user_id": auth.UserID, "currency": "USD", "price_unit": "USD per token; fixed prices per billable unit",
++		"groups": groups, "complete": true}
++	encoded, err := json.Marshal(payload)
++	if err != nil {
++		relayFailure(c, 503, "Purchaser catalog encoding failed")
++		return
++	}
++	payload["revision"] = relayDigest(string(encoded))
++	payload["generated_at"] = time.Now().UTC()
++	payload["effective_at"] = payload["generated_at"]
++	payload["effective_at_semantics"] = "Observed current contract, not historical activation time; source_updated_at is the group row timestamp."
++	payload["price_semantics"] = "Purchaser payable standing unit prices, including user rate. Apply recurring time/peak and request-specific tier rules; actual_cost is authoritative after settlement."
++	c.JSON(200, gin.H{"code": 0, "data": payload})
++}
++
++// ReconcileKeys grants no additional groups. Every call rechecks the user's
++// current permissions. One database lock serializes each installation's work.
++func (h *CUAIRelayHandler) ReconcileKeys(c *gin.Context) {
++	auth, _, ok := h.authorize(c, true)
++	if !ok {
++		return
++	}
++	ctx := c.Request.Context()
++	groups, err := h.catalog(ctx, auth.UserID)
++	if err != nil {
++		relayFailure(c, 503, "Complete purchaser catalog unavailable")
++		return
++	}
++	items := []gin.H{}
++	runner, available := h.keys.(service.CUAIManagedChatTransactionRunner)
++	if !available {
++		relayFailure(c, 503, "Transactional key service unavailable")
++		return
++	}
++	err = runner.WithCUAIManagedChatTransaction(ctx, func(txctx context.Context, tx service.CUAIManagedChatSQL) error {
++		if _, err := managedChatKeyID(txctx, tx, `SELECT id FROM cuai_relay_authorizations
++			WHERE id=$1 AND revoked_at IS NULL AND expires_at>NOW() FOR UPDATE`, auth.ID); err != nil {
++			return err
++		}
++		current, err := h.keys.GetAvailableGroups(txctx, auth.UserID)
++		if err != nil {
++			return err
++		}
++		allowed := make(map[int64]bool, len(current))
++		for _, group := range current {
++			allowed[group.ID] = true
++		}
++		for _, group := range groups {
++			if !allowed[group.ID] {
++				return service.ErrGroupNotAllowed
++			}
++			var key *service.APIKey
++			keyID, err := managedChatKeyID(txctx, tx, `SELECT key_id FROM cuai_relay_keys WHERE authorization_id=$1 AND group_id=$2`, auth.ID, group.ID)
++			if errors.Is(err, sql.ErrNoRows) {
++				name := fmt.Sprintf("relay/%d/%d", auth.ID, group.ID)
++				key, err = h.keys.Create(txctx, auth.UserID, service.CreateAPIKeyRequest{Name: name, GroupID: &group.ID})
++				if err != nil {
++					return err
++				}
++				if _, err = tx.ExecContext(txctx, `INSERT INTO cuai_relay_keys(authorization_id,group_id,key_id) VALUES ($1,$2,$3)`, auth.ID, group.ID, key.ID); err != nil {
++					return err
++				}
++			} else if err == nil {
++				key, err = h.keys.GetByID(txctx, keyID)
++			}
++			if err != nil {
++				return err
++			}
++			if key.UserID != auth.UserID || key.GroupID == nil || *key.GroupID != group.ID {
++				return service.ErrGroupNotAllowed
++			}
++			items = append(items, gin.H{"group_id": group.ID, "key_id": key.ID, "key": key.Key, "status": key.Status, "expires_at": key.ExpiresAt})
++		}
++		return nil
++	})
++	if err != nil {
++		code := 503
++		if errors.Is(err, service.ErrGroupNotAllowed) {
++			code = 403
++		}
++		if errors.Is(err, service.ErrAPIKeyCreateLimited) || errors.Is(err, service.ErrAPIKeyCountExceeded) {
++			code = 429
++		}
++		relayFailure(c, code, "Transactional key synchronization failed; existing credentials retained")
++		return
++	}
++	c.JSON(200, gin.H{"code": 0, "data": gin.H{"user_id": auth.UserID, "keys": items}})
++}
++
++func (h *CUAIRelayHandler) Usage(c *gin.Context, gateway *GatewayHandler) {
++	auth, _, ok := h.authorize(c, false)
++	if !ok {
++		return
++	}
++	keyID, err := strconv.ParseInt(c.Query("key_id"), 10, 64)
++	if err != nil || keyID <= 0 || len(c.Query("request_id")) > 256 {
++		relayFailure(c, 400, "A valid managed key_id is required")
++		return
++	}
++	var owned bool
++	err = h.db.QueryRowContext(c.Request.Context(), `SELECT EXISTS(
++		SELECT 1 FROM cuai_relay_keys k JOIN api_keys a ON a.id=k.key_id
++		WHERE k.authorization_id=$1 AND k.key_id=$2 AND a.user_id=$3 AND a.deleted_at IS NULL)`,
++		auth.ID, keyID, auth.UserID).Scan(&owned)
++	if err != nil {
++		relayFailure(c, 503, "Usage ownership check unavailable")
++		return
++	}
++	if !owned {
++		relayFailure(c, 403, "Key is not owned by this installation")
++		return
++	}
++	start, end, err := parseKeyBillingRange(c, time.Now().UTC())
++	if err != nil {
++		relayFailure(c, 400, err.Error())
++		return
++	}
++	gateway.keyBillingRecords(c, usagestats.UsageLogFilters{
++		UserID: auth.UserID, APIKeyID: keyID, RequestID: c.Query("request_id"), StartTime: &start, EndTime: &end,
++	})
++}
+--- /dev/null
++++ b/internal/handler/cuai_relay_handler_test.go
+@@ -0,0 +1,244 @@
++//go:build unit
++
++package handler
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/DATA-DOG/go-sqlmock"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++	"github.com/stretchr/testify/require"
++)
++
++func TestCUAIRelayPriceIncludesPurchaserRateAndAllDimensions(t *testing.T) {
++	p := service.ChannelModelPricing{
++		InputPrice: new(2e-6), OutputPrice: new(10e-6), CacheReadPrice: new(.2e-6),
++		CacheWritePrice: new(3e-6), CacheWrite1hPrice: new(4e-6),
++		PerRequestPrice: new(.4), FastMultiplier: new(2.),
++		Intervals:   []service.PricingInterval{{InputPrice: new(4e-6), CacheReadPrice: new(.4e-6)}},
++		TimePricing: &service.ChannelTimePricing{Timezone: "Asia/Shanghai", Periods: []service.ChannelTimePricingPeriod{{StartTime: "09:00", EndTime: "12:00", Multiplier: .5}}},
++	}
++	out, err := relayPrice(p, 1.5)
++	require.NoError(t, err)
++	require.InDelta(t, 3e-6, *out.InputPrice, 1e-12)
++	require.InDelta(t, 6e-6, *out.Intervals[0].InputPrice, 1e-12)
++	require.InDelta(t, 6e-6, *out.CacheWrite1hPrice, 1e-12)
++	require.InDelta(t, .6, *out.PerRequestPrice, 1e-12)
++	require.Equal(t, 2., *out.FastMultiplier)
++	require.Equal(t, p.TimePricing, out.TimePricing)
++	require.Equal(t, 2e-6, *p.InputPrice)
++	require.Nil(t, out.CUAITokenPricing)
++}
++
++func TestCUAIRelayPriceRejectsNegative(t *testing.T) {
++	_, err := relayPrice(service.ChannelModelPricing{InputPrice: new(-1.)}, 1)
++	require.Error(t, err)
++}
++
++func TestCUAIRelayCatalogScopesUserAndHonorsHiding(t *testing.T) {
++	groups := []service.Group{{ID: 7, Name: "owned", Platform: "openai", RateMultiplier: 5,
++		ModelPricing: []service.ChannelModelPricing{{Models: []string{"a", "hidden", "a"}, InputPrice: new(2e-6), OutputPrice: new(4e-6)}}},
++		{ID: 8, Name: "archived"}}
++	keys := &cuaiTokenStoreStub{groups: groups}
++	reader := &cuaiConsoleGroupReaderStub{rates: map[int64]float64{7: 1.5}}
++	pools := &cuaiPoolCatalogStub{catalog: map[string]cuaiServiceGroupMetadata{
++		"owned": {HiddenModels: []string{"hidden"}, PublicID: "svc_111111111111111111111111", PublicName: "公开号池"}, "archived": {Archived: true},
++	}}
++	h := &CUAIRelayHandler{keys: keys, console: NewCUAIConsoleContractHandler(reader, nil, pools)}
++	result, err := h.catalog(context.Background(), 42)
++	require.NoError(t, err)
++	require.Len(t, result, 1)
++	require.Len(t, result[0].Models, 1)
++	require.Equal(t, "a", result[0].Models[0].Name)
++	require.Equal(t, "公开号池", result[0].Name)
++	require.InDelta(t, 3e-6, *result[0].Models[0].Pricing.InputPrice, 1e-12)
++}
++
++func TestCUAIRelayCatalogFailureIsNotEmptySuccess(t *testing.T) {
++	h := &CUAIRelayHandler{keys: &cuaiTokenStoreStub{groupsErr: errors.New("database offline")}}
++	_, err := h.catalog(context.Background(), 42)
++	require.Error(t, err)
++}
++
++func relayAuthMock(t *testing.T) (*CUAIRelayHandler, sqlmock.Sqlmock) {
++	db, mock, err := sqlmock.New()
++	require.NoError(t, err)
++	t.Cleanup(func() { db.Close(); require.NoError(t, mock.ExpectationsWereMet()) })
++	return &CUAIRelayHandler{db: db}, mock
++}
++
++func TestCUAIRelayAuthorizationChecksScopeAndRevocation(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		queryError error
++		write      bool
++		want       int
++	}{
++		{"revoked", sql.ErrNoRows, false, 401},
++		{"database", errors.New("down"), false, 503},
++		{"read_only", nil, true, 403},
++		{"valid_read", nil, false, 200},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			h, mock := relayAuthMock(t)
++			query := mock.ExpectQuery("SELECT a.id,a.user_id")
++			if tc.queryError != nil {
++				query.WillReturnError(tc.queryError)
++			} else {
++				query.WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "name", "manage_keys", "expires_at"}).
++					AddRow(7, 42, "site", false, time.Now().Add(time.Hour)))
++			}
++			c, w := newCUAIConsoleTestContext(t, http.MethodGet, "/api/v1/relay/catalog", false)
++			c.Request.Header.Set("Authorization", "Bearer cuai_sync_"+strings.Repeat("1", 64))
++			_, _, ok := h.authorize(c, tc.write)
++			require.Equal(t, tc.want == 200, ok)
++			if !ok {
++				require.Equal(t, tc.want, w.Code)
++			}
++		})
++	}
++}
++
++func TestCUAIRelayOrdinaryModelKeyCannotActAsSyncToken(t *testing.T) {
++	h, _ := relayAuthMock(t)
++	c, w := newCUAIConsoleTestContext(t, "GET", "/api/v1/relay/catalog", false)
++	c.Request.Header.Set("Authorization", "Bearer sk-a-model-key")
++	_, _, ok := h.authorize(c, false)
++	require.False(t, ok)
++	require.Equal(t, 401, w.Code)
++}
++
++func TestCUAIRelayIssueStoresHashOnly(t *testing.T) {
++	h, mock := relayAuthMock(t)
++	mock.ExpectQuery("INSERT INTO cuai_relay_authorizations").
++		WithArgs(int64(42), "site", sqlmock.AnyArg(), true, sqlmock.AnyArg()).
++		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
++	c, w := newCUAIConsoleTestContext(t, "POST", "/api/v1/relay/authorizations", true)
++	c.Request.Body = http.NoBody
++	c.Request = c.Request.Clone(c.Request.Context())
++	c.Request.Body = io.NopCloser(strings.NewReader(`{"name":"site","manage_keys":true,"expires_in_days":365}`))
++	h.CreateAuthorization(c)
++	require.Equal(t, 201, w.Code, w.Body.String())
++	var result struct {
++		Data struct {
++			Token string `json:"token"`
++		} `json:"data"`
++	}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
++	require.Len(t, result.Data.Token, 74)
++	require.NotEqual(t, result.Data.Token, relayDigest(result.Data.Token))
++}
++
++func TestCUAIRelayImportPreservesLocalDisplayAndSales(t *testing.T) {
++	settings := &cuaiServiceGroupSettingStub{values: map[string]string{
++		cuaiServiceGroupPricingKey: `{"local":{"cost_ratio":1,"basis_ratio":2}}`,
++	}}
++	store := &cuaiServiceGroupStoreStub{groups: []service.Group{
++		{ID: 9, Name: "local", Platform: "openai", RateMultiplier: 1.7},
++	}}
++	h := newCUAIServiceGroupHandler(store, settings, &cuaiConsoleGroupReaderStub{}, &cuaiConsoleModelReaderStub{})
++	c, w := newCUAIServiceGroupContext(t, "PUT", "/api/v1/relay/groups/9/pricing",
++		`{"name":"同步号池","revision":"r2","prices":[{"models":["m"],"platform":"openai","billing_mode":"token","input_price":0.000002,"output_price":0.000008,"cache_read_price":0.0000002}]}`,
++		service.CUAIRoleDevelopment, true)
++	c.Params = append(c.Params, gin.Param{Key: "id", Value: "9"})
++	h.ImportRelayPricing(c)
++	require.Equal(t, 200, w.Code, w.Body.String())
++	require.Equal(t, 1.7, *store.updated.RateMultiplier)
++	require.InDelta(t, 4e-6, *(*store.updated.ModelPricing)[0].InputPrice, 1e-12)
++	require.InDelta(t, .4e-6, *(*store.updated.ModelPricing)[0].CacheReadPrice, 1e-12)
++	var response struct {
++		Data struct {
++			D float64 `json:"display_multiplier"`
++			S float64 `json:"sales_coefficient"`
++		} `json:"data"`
++	}
++	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
++	require.Equal(t, 2., response.Data.D)
++	require.Equal(t, 1.7, response.Data.S)
++	require.Contains(t, settings.set[cuaiServiceGroupCatalogKey], "public_id")
++}
++
++type relayTransactionalKeys struct {
++	*cuaiTokenStoreStub
++	db *sql.DB
++}
++
++func (s *relayTransactionalKeys) WithCUAIManagedChatTransaction(ctx context.Context, fn func(context.Context, service.CUAIManagedChatSQL) error) error {
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return err
++	}
++	defer tx.Rollback()
++	if err := fn(ctx, tx); err != nil {
++		return err
++	}
++	return tx.Commit()
++}
++
++func TestCUAIRelayKeyReuseAndMappingRollback(t *testing.T) {
++	for _, mode := range []string{"reuse", "create", "mapping_failure"} {
++		t.Run(mode, func(t *testing.T) {
++			h, mock := relayAuthMock(t)
++			mock.ExpectQuery("SELECT a.id,a.user_id").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "name", "manage_keys", "expires_at"}).AddRow(3, 42, "site", true, time.Now().Add(time.Hour)))
++			gid := int64(7)
++			store := &cuaiTokenStoreStub{
++				groups:       []service.Group{{ID: gid, Name: "owned", Platform: "openai"}},
++				fetchedKey:   &service.APIKey{ID: 9, UserID: 42, GroupID: &gid, Key: "existing", Status: "disabled"},
++				createResult: &service.APIKey{ID: 9, UserID: 42, GroupID: &gid, Key: "created", Status: "active"},
++			}
++			h.keys = &relayTransactionalKeys{store, h.db}
++			pools := &cuaiPoolCatalogStub{catalog: map[string]cuaiServiceGroupMetadata{"owned": {PublicID: "svc_111111111111111111111111", PublicName: "Public"}}}
++			h.console = NewCUAIConsoleContractHandler(&cuaiConsoleGroupReaderStub{}, nil, pools)
++			mock.ExpectBegin()
++			mock.ExpectQuery("SELECT id FROM cuai_relay_authorizations").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
++			q := mock.ExpectQuery("SELECT key_id FROM cuai_relay_keys")
++			if mode == "reuse" {
++				q.WillReturnRows(sqlmock.NewRows([]string{"key_id"}).AddRow(9))
++			} else {
++				q.WillReturnRows(sqlmock.NewRows([]string{"key_id"}))
++				insert := mock.ExpectExec("INSERT INTO cuai_relay_keys")
++				if mode == "mapping_failure" {
++					insert.WillReturnError(errors.New("write failed"))
++				} else {
++					insert.WillReturnResult(sqlmock.NewResult(1, 1))
++				}
++			}
++			if mode == "mapping_failure" {
++				mock.ExpectRollback()
++			} else {
++				mock.ExpectCommit()
++			}
++			c, w := newCUAIConsoleTestContext(t, "POST", "/api/v1/relay/keys/reconcile", false)
++			c.Request.Header.Set("Authorization", "Bearer cuai_sync_"+strings.Repeat("a", 64))
++			h.ReconcileKeys(c)
++			if mode == "mapping_failure" {
++				require.Equal(t, 503, w.Code)
++				require.NotContains(t, w.Body.String(), "created")
++			} else {
++				require.Equal(t, 200, w.Code, w.Body.String())
++				if mode == "reuse" {
++					require.Zero(t, store.createCalls)
++					require.Contains(t, w.Body.String(), "disabled")
++				}
++			}
++		})
++	}
++}
++
++func TestCUAIRelayModelKeyRequestIDFilter(t *testing.T) {
++	repo := &keyBillingRepoStub{}
++	w := requestKeyBilling(repo, billingTestKey(), 42, "/api/log/token?request_id=only-this&user_id=99")
++	require.Equal(t, 200, w.Code)
++	require.Equal(t, "only-this", repo.filters.RequestID)
++	require.Equal(t, int64(42), repo.filters.UserID)
++	require.Equal(t, int64(7), repo.filters.APIKeyID)
++}
+--- /dev/null
++++ b/internal/handler/cuai_relay_pricing.go
+@@ -0,0 +1,132 @@
++package handler
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"strconv"
++	"time"
++
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++)
++
++// ImportRelayPricing replaces only the synchronized base quote. Existing
++// display D and sale S are read from this site and retained independently.
++func (h *CUAIServiceGroupHandler) ImportRelayPricing(c *gin.Context) {
++	if !cuaiRequireServiceGroupAdmin(c) {
++		return
++	}
++	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
++	var req struct {
++		Name     string                        `json:"name"`
++		Revision string                        `json:"revision"`
++		Prices   []service.ChannelModelPricing `json:"prices"`
++	}
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20)
++	if err != nil || id <= 0 || c.ShouldBindJSON(&req) != nil || req.Revision == "" || len(req.Name) > 128 {
++		relayFailure(c, 400, "Invalid synchronized quote")
++		return
++	}
++	all, err := h.groups.GetAllGroupsIncludingInactive(c.Request.Context())
++	if err != nil {
++		relayFailure(c, 503, "Local groups unavailable")
++		return
++	}
++	var group *service.Group
++	for i := range all {
++		if all[i].ID == id {
++			group = &all[i]
++			break
++		}
++	}
++	if group == nil {
++		relayFailure(c, 404, "Local group not found")
++		return
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	raws, err := h.settings.GetMultiple(c.Request.Context(), []string{cuaiServiceGroupPricingKey})
++	if err != nil {
++		relayFailure(c, 503, "Local pricing unavailable")
++		return
++	}
++	raw := raws[cuaiServiceGroupPricingKey]
++	document := map[string]json.RawMessage{}
++	if raw != "" {
++		if json.Unmarshal([]byte(raw), &document) != nil || document == nil {
++			relayFailure(c, 503, "Local pricing document invalid")
++			return
++		}
++	}
++	pricing := cuaiServiceGroupPricing{CostRatio: 1, BasisRatio: 1}
++	if previous, exists := document[group.Name]; exists {
++		if json.Unmarshal(previous, &pricing) != nil || cuaiValidatePricing(pricing) != nil {
++			relayFailure(c, 503, "Existing display pricing invalid")
++			return
++		}
++	}
++	cards := make([]service.ChannelModelPricing, 0, len(req.Prices))
++	for _, card := range req.Prices {
++		if len(card.Models) == 0 || card.Platform != group.Platform || !card.BillingMode.IsValid() ||
++			service.ValidateIntervals(card.Intervals, card.BillingMode) != nil {
++			relayFailure(c, 400, "Invalid synchronized model price")
++			return
++		}
++		value, err := relayPrice(card, 1)
++		if err != nil {
++			relayFailure(c, 400, "Invalid synchronized amount")
++			return
++		}
++		value, err = service.ScaleCUAITokenPrice(value, pricing.BasisRatio)
++		if err != nil {
++			relayFailure(c, 400, "Invalid synchronized token quote")
++			return
++		}
++		cards = append(cards, value)
++	}
++	pricing.CostRatio = 1
++	pricing.PublicPriceCards = cards
++	pricing.PublicPriceBasis = "explicit_reference"
++	pricing.PublicPriceVerifiedAt = time.Now().UTC().Format(time.RFC3339Nano)
++	pricing.PublicPriceSource, _ = json.Marshal(map[string]any{"source": "cuai",
++		"revision": req.Revision, "currency": "USD", "price_currency": "USD", "display_basis_ratio": pricing.BasisRatio})
++	document[group.Name], err = json.Marshal(pricing)
++	if err != nil {
++		relayFailure(c, 400, "Invalid synchronized quote")
++		return
++	}
++	next, err := json.Marshal(document)
++	if err != nil {
++		relayFailure(c, 503, "Local pricing encoding failed")
++		return
++	}
++	err = h.groups.UpdateCUAIGroupPricing(c.Request.Context(), group.ID, service.CUAIGroupPricingUpdate{
++		ExpectedUpdatedAt: group.UpdatedAt, ExpectedRate: group.RateMultiplier,
++		ExpectedDocument: raw, Document: string(next), RateMultiplier: group.RateMultiplier, ModelPricing: &cards,
++	})
++	if errors.Is(err, service.ErrCUAIGroupPricingConflict) {
++		relayFailure(c, 409, "Local pricing changed; reread and retry")
++		return
++	}
++	if err != nil {
++		relayFailure(c, 503, "Local pricing update failed")
++		return
++	}
++	catalog, _, ok := h.loadDocumentsLocked(c)
++	if !ok {
++		return
++	}
++	entry, exists := catalog[group.Name]
++	if !exists {
++		entry.Name, entry.Platform = req.Name, group.Platform
++	}
++	entry.CatalogModels = []string{}
++	for _, card := range cards {
++		entry.CatalogModels = append(entry.CatalogModels, card.Models...)
++	}
++	if !h.storeMetadataLocked(c, group.Name, &entry) {
++		return
++	}
++	c.JSON(200, gin.H{"code": 0, "data": gin.H{"group_id": group.ID, "display_multiplier": pricing.BasisRatio, "sales_coefficient": group.RateMultiplier}})
++}
+--- a/internal/handler/gateway_key_billing.go
++++ b/internal/handler/gateway_key_billing.go
+@@ -50,6 +50,11 @@
+ 	}
+ 	filters := usagestats.UsageLogFilters{UserID: subject.UserID, APIKeyID: key.ID, StartTime: &start, EndTime: &end}
+ 	if c.Request.URL.Path == "/api/log/token" {
++		if len(c.Query("request_id")) > 256 {
++			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Invalid request_id")
++			return
++		}
++		filters.RequestID = c.Query("request_id")
+ 		h.keyBillingRecords(c, filters)
+ 		return
+ 	}
+--- a/internal/service/cuai_group_pricing.go
++++ b/internal/service/cuai_group_pricing.go
+@@ -48,8 +48,15 @@
+ 	storedDocument := ""
+ 	if setting != nil {
+ 		storedDocument = setting.Value
+-	} else if input.ExpectedDocument != "" || input.Document != "" {
++	} else if input.ExpectedDocument != "" {
+ 		return ErrCUAIGroupPricingConflict
++	} else if input.Document != "" {
++		// A fresh downstream has no pricing document until its first import.
++		// Create it inside the same transaction as the group price update.
++		setting, err = tx.Setting.Create().SetKey("service_group_setting.pricing").SetValue(input.Document).Save(opCtx)
++		if err != nil {
++			return err
++		}
+ 	}
+ 	stored, err := tx.Group.Query().Where(dbgroup.IDEQ(id), dbgroup.DeletedAtIsNil()).ForUpdate().Only(opCtx)
+ 	if err != nil {
+--- /dev/null
++++ b/internal/service/cuai_relay_pricing_test.go
+@@ -0,0 +1,30 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"github.com/stretchr/testify/require"
++	"testing"
++)
++
++func TestCUAIRelayInitialPricingDocumentIsAtomic(t *testing.T) {
++	client, _ := newCUAIGroupPricingTransactionTestClient(t)
++	ctx := context.Background()
++	group, err := client.Group.Create().SetName("relay-first").SetPlatform("openai").SetRateMultiplier(1.7).Save(ctx)
++	require.NoError(t, err)
++	group, err = client.Group.Get(ctx, group.ID)
++	require.NoError(t, err)
++	cards := []ChannelModelPricing{{Models: []string{"m"}, Platform: "openai", BillingMode: BillingModeToken, InputPrice: new(2e-6), OutputPrice: new(8e-6)}}
++	err = (&adminServiceImpl{entClient: client}).UpdateCUAIGroupPricing(ctx, group.ID, CUAIGroupPricingUpdate{
++		ExpectedUpdatedAt: group.UpdatedAt, ExpectedRate: 1.7, ExpectedDocument: "",
++		Document: `{"relay-first":{"basis_ratio":1}}`, RateMultiplier: 1.7, ModelPricing: &cards,
++	})
++	require.NoError(t, err)
++	stored, err := client.Group.Get(ctx, group.ID)
++	require.NoError(t, err)
++	require.Equal(t, 1.7, stored.RateMultiplier)
++	doc, err := client.Setting.Query().Only(ctx)
++	require.NoError(t, err)
++	require.JSONEq(t, `{"relay-first":{"basis_ratio":1}}`, doc.Value)
++}
+--- /dev/null
++++ b/internal/server/cuai_relay_routes.go
+@@ -0,0 +1,29 @@
++package server
++
++import (
++	"github.com/Wei-Shaw/sub2api/internal/handler"
++	m "github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/gin-gonic/gin"
++)
++
++func registerCUAIRelayRoutes(r *gin.Engine, h *handler.Handlers, jwt m.JWTAuthMiddleware, audit m.AuditLogMiddleware, limiter *m.PanelRateLimiter) {
++	relay := handler.NewCUAIRelayHandler(h.CUAIWorkspace, h.CUAIConsole)
++	user := r.Group("/api/v1/relay")
++	user.Use(gin.HandlerFunc(jwt), gin.HandlerFunc(audit), limiter.Global())
++	user.POST("/authorizations", relay.CreateAuthorization)
++	user.GET("/authorizations", relay.ListAuthorizations)
++	user.DELETE("/authorizations/:id", relay.RevokeAuthorization)
++	user.PUT("/groups/:id/pricing", h.CUAIServiceGroups.ImportRelayPricing)
++
++	browser := r.Group("/api/user/relay")
++	browser.Use(h.CUAIBrowser.Authentication(), h.CUAIBrowser.Audit(), limiter.Global())
++	browser.POST("/authorizations", h.CUAIBrowser.Origin(), relay.CreateAuthorization)
++	browser.GET("/authorizations", relay.ListAuthorizations)
++	browser.DELETE("/authorizations/:id", h.CUAIBrowser.Origin(), relay.RevokeAuthorization)
++
++	sync := r.Group("/api/v1/relay")
++	sync.Use(limiter.PublicIP())
++	sync.GET("/catalog", relay.Catalog)
++	sync.POST("/keys/reconcile", relay.ReconcileKeys)
++	sync.GET("/usage", func(c *gin.Context) { relay.Usage(c, h.Gateway) })
++}
+--- a/internal/server/router.go
++++ b/internal/server/router.go
+@@ -129,6 +129,7 @@
+ 	// 面板 API 限流器：认证接口按用户 ID、公开接口按安全客户端 IP，
+ 	// 防止高频刷管理面接口打爆数据库（阈值可在系统设置中调整）。
+ 	panelRateLimiter := middleware2.NewPanelRateLimiter(redisClient, settingService)
++	registerCUAIRelayRoutes(r, h, jwtAuth, auditLog, panelRateLimiter)
+ 
+ 	// Public boot contract for the retained CUAI React console. Business APIs
+ 	// stay disabled until their native Sub2API adaptations are implemented.
+--- /dev/null
++++ b/migrations/280_cuai_relay_authorizations.sql
+@@ -0,0 +1,19 @@
++-- Delegated relay credentials are distinct from model keys and browser sessions.
++CREATE TABLE IF NOT EXISTS cuai_relay_authorizations (
++    id BIGSERIAL PRIMARY KEY,
++    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    name VARCHAR(80) NOT NULL,
++    token_hash CHAR(64) NOT NULL UNIQUE,
++    manage_keys BOOLEAN NOT NULL DEFAULT FALSE,
++    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++    expires_at TIMESTAMPTZ NOT NULL,
++    revoked_at TIMESTAMPTZ
++);
++CREATE UNIQUE INDEX IF NOT EXISTS cuai_relay_authorizations_active_name
++    ON cuai_relay_authorizations (user_id, name) WHERE revoked_at IS NULL;
++CREATE TABLE IF NOT EXISTS cuai_relay_keys (
++    authorization_id BIGINT NOT NULL REFERENCES cuai_relay_authorizations(id) ON DELETE CASCADE,
++    group_id BIGINT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
++    key_id BIGINT NOT NULL UNIQUE REFERENCES api_keys(id) ON DELETE CASCADE,
++    PRIMARY KEY (authorization_id, group_id)
++);
+--- a/cmd/server/VERSION
++++ b/cmd/server/VERSION
+@@ -1 +1 @@
+-0.2.18
++2.1.0-rc1
