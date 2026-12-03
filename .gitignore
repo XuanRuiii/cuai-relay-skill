@@ -1,0 +1,10 @@
+.env
+.env.*
+__pycache__/
+*.pyc
+*.zip
+*.zip.part
+.cuai-downloads/
+.cuai-install.json
+.cuai-upstreams.json
+*session*.json

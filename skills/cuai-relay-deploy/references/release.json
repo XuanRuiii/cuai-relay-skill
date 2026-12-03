@@ -1,0 +1,10 @@
+{
+  "repository": "XuanRuiii/cuai-relay-skill",
+  "tag": "v1.0.0",
+  "archive": "cuai-relay-bound-2.0.0-comments1.zip",
+  "archive_root": "cuai-relay-bound-2.0.0-comments1",
+  "sha256": "bca8f701b674a30500ab2ee96e865959dc58aebf0a06befb1ef673ddbcf55fbe",
+  "runtime_version": "2.0.0",
+  "platform": "linux/amd64",
+  "upstream": "https://cuai.de5.net"
+}

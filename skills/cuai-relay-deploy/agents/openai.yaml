@@ -1,0 +1,4 @@
+interface:
+  display_name: "CUAI 中转站一键部署"
+  short_description: "下载 CUAI 绑定发行包，生成独立密钥并配置下游中转站，执行启动与健康检查"
+  default_prompt: "使用 $cuai-relay-deploy 在我指定的服务器部署 CUAI 专用中转站。"
