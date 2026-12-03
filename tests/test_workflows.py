@@ -30,6 +30,11 @@ class PreparationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
+        for name in ("urlopen", "build_opener"):
+            network_guard = patch.object(deploy.urllib.request, name,
+                                         side_effect=AssertionError("unexpected real request during deploy test"))
+            network_guard.start()
+            self.addCleanup(network_guard.stop)
         self.archive = self.base / "sample.zip"
         with zipfile.ZipFile(self.archive, "w") as z:
             z.writestr("release/compose.yaml", "services: {}\n")
@@ -101,8 +106,10 @@ class PreparationTests(unittest.TestCase):
     def test_custom_cli_prepare_repeat_deploy_and_status(self):
         self.target = self.base / ("backend192 site " + "x" * 140)
         archive, sha256 = self.local_archive({"backend192/compose.yaml": "services: {}\n"})
-        rc, out, err = self.cli("prepare", "--admin-email", "owner@example.com",
-                                "--archive", archive, "--sha256", sha256.upper())
+        with patch.object(deploy, "download_runtime") as download:
+            rc, out, err = self.cli("prepare", "--admin-email", "owner@example.com",
+                                    "--archive", archive, "--sha256", sha256.upper())
+        download.assert_not_called()
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out)["release_sha256"], sha256)
         self.assertTrue(json.loads(out)["local_archive_verified"])
@@ -135,18 +142,148 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertFalse(self.target.exists())
 
-    def test_fresh_install_requires_reviewed_archive_without_network_fallback(self):
-        self.target = self.base / "missing-parent" / "new-site"
-        with patch.object(deploy.urllib.request, "urlopen") as urlopen, patch.object(deploy, "docker_environment") as docker:
-            for action in ("prepare", "deploy"):
-                with self.subTest(action=action):
-                    rc, _, err = self.cli(action, "--admin-email", "owner@example.com")
-                    self.assertEqual(rc, 1)
-                    self.assertIn("--archive", err)
-                    self.assertIn("--sha256", err)
-        urlopen.assert_not_called()
+    def test_fresh_prepare_and_deploy_use_pinned_runtime_without_archive_flags(self):
+        for action in ("prepare", "deploy"):
+            with self.subTest(action=action):
+                self.target = self.base / action
+                with patch.object(deploy, "download_runtime", return_value=(self.archive, self.sha256)) as download, \
+                        patch.object(deploy, "docker_environment") as docker, \
+                        patch.object(deploy.subprocess, "run") as run, \
+                        patch.object(deploy, "health", return_value="http://127.0.0.1:8080/health"):
+                    rc, out, err = self.cli(action, "--admin-email", "owner@example.com")
+                self.assertEqual(rc, 0, err)
+                download.assert_called_once()
+                self.assertEqual(json.loads(out)["release_sha256"], self.sha256)
+                self.assertTrue((self.target / "compose.yaml").is_file())
+                if action == "prepare":
+                    docker.assert_not_called()
+                    run.assert_not_called()
+                else:
+                    docker.assert_called_once()
+                    self.assertTrue(json.loads(out)["containers_started"])
+                    self.assertEqual(run.call_args.args[0][-3:], ["up", "-d", "--build"])
+
+    def test_repeat_uses_existing_runtime_and_credentials_without_download(self):
+        with patch.object(deploy, "download_runtime", return_value=(self.archive, self.sha256)):
+            rc, _, err = self.cli("prepare", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 0, err)
+        original = (self.target / ".env").read_bytes()
+        with patch.object(deploy, "download_runtime") as download, patch.object(deploy, "docker_environment"), \
+                patch.object(deploy.subprocess, "run") as run, patch.object(deploy, "health", return_value="health"):
+            self.assertEqual(self.cli("prepare")[0], 0)
+            self.assertEqual(self.cli("deploy")[0], 0)
+        download.assert_not_called()
+        self.assertEqual(run.call_args.args[0][-3:], ["up", "-d", "--build"])
+        self.assertEqual((self.target / ".env").read_bytes(), original)
+
+    def test_runtime_download_uses_only_the_fixed_github_asset_and_pinned_digest(self):
+        tag, name = "vfixture", "reviewed-runtime.zip"
+        directory = self.base / "download"
+        directory.mkdir()
+        content = self.archive.read_bytes()
+        with patch.object(deploy, "OFFICIAL_RUNTIME", (tag, name, self.sha256)), \
+                patch.object(deploy.urllib.request, "build_opener") as builder:
+            open_url = builder.return_value.open
+            open_url.return_value = io.BytesIO(content)
+            path, digest = deploy.download_runtime(directory)
+        open_url.assert_called_once()
+        request = open_url.call_args.args[0]
+        self.assertEqual(getattr(request, "full_url", request),
+                         f"https://github.com/XuanRuiii/cuai-relay-skill/releases/download/{tag}/{name}")
+        self.assertEqual(digest, self.sha256)
+        self.assertEqual(path.read_bytes(), content)
+
+    def test_unpublished_runtime_does_not_make_network_requests(self):
+        with patch.object(deploy, "OFFICIAL_RUNTIME", None), \
+                patch.object(deploy.urllib.request, "build_opener") as builder, \
+                patch.object(deploy, "docker_environment") as docker:
+            rc, _, err = self.cli("prepare", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 1)
+        self.assertIn("自动部署暂不可用", err)
+        builder.assert_not_called()
         docker.assert_not_called()
-        self.assertFalse(self.target.parent.exists())
+        self.assertFalse(self.target.exists())
+
+    def test_corrupt_runtime_download_uses_only_the_pinned_digest(self):
+        with patch.object(deploy, "OFFICIAL_RUNTIME", ("vfixture", "reviewed-runtime.zip", self.sha256)), \
+                patch.object(deploy.urllib.request, "build_opener") as builder, \
+                patch.object(deploy, "docker_environment") as docker, patch.object(deploy.subprocess, "run") as run:
+            open_url = builder.return_value.open
+            open_url.return_value = io.BytesIO(b"corrupt payload")
+            rc, _, err = self.cli("deploy", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 1)
+        self.assertIn("SHA-256 不匹配", err)
+        open_url.assert_called_once()
+        docker.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(self.target.exists())
+
+    def test_missing_runtime_asset_does_not_start_compose_or_print_redirect_details(self):
+        signed_destination = "https://release-assets.githubusercontent.com/fixture?token=synthetic-query-token"
+        with patch.object(deploy, "OFFICIAL_RUNTIME", ("vfixture", "reviewed-runtime.zip", self.sha256)), \
+                patch.object(deploy.urllib.request, "build_opener") as builder, \
+                patch.object(deploy, "docker_environment") as docker, patch.object(deploy.subprocess, "run") as run:
+            open_url = builder.return_value.open
+            open_url.side_effect = deploy.urllib.error.HTTPError(
+                signed_destination, 404, "synthetic-server-message", {}, io.BytesIO(b"synthetic-response"))
+            rc, _, err = self.cli("deploy", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 1)
+        for private in ("synthetic-query-token", "synthetic-server-message", "synthetic-response"):
+            self.assertNotIn(private, err)
+        open_url.assert_called_once()
+        docker.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(self.target.exists())
+
+    def test_runtime_redirect_stays_on_github_https(self):
+        redirect = deploy.RuntimeRedirect()
+        original = deploy.urllib.request.Request("https://github.com/example/asset")
+        allowed = "https://release-assets.githubusercontent.com/reviewed-runtime.zip"
+        self.assertEqual(redirect.redirect_request(original, None, 302, "", {}, allowed).full_url, allowed)
+        for blocked in ("https://release-assets.githubusercontent.com.example.invalid/reviewed-runtime.zip",
+                        "http://release-assets.githubusercontent.com/reviewed-runtime.zip"):
+            with self.subTest(blocked=blocked), self.assertRaises(RuntimeError):
+                redirect.redirect_request(original, None, 302, "", {}, blocked)
+
+    def test_setup_checks_healthy_deployment_before_starting_cuai_connect(self):
+        events = []
+
+        def health(*args):
+            events.append("health")
+            return "http://127.0.0.1:8080/health"
+
+        def connect(target, *args, **kwargs):
+            events.append("connect")
+            self.assertEqual(target, self.target.resolve())
+            self.assertTrue((target / "compose.yaml").is_file())
+            return {"selected_groups": []}
+
+        def catalog(target):
+            events.append("catalog")
+            self.assertEqual(target, self.target.resolve())
+            return {"groups": []}
+
+        with patch.object(deploy, "download_runtime", return_value=(self.archive, self.sha256)) as download, \
+                patch.object(deploy, "docker_environment"), \
+                patch.object(deploy.subprocess, "run") as run, \
+                patch.object(deploy, "health", side_effect=health), patch("sync.connect", side_effect=connect) as cuai, \
+                patch("sync.catalog", side_effect=catalog):
+            rc, out, err = self.cli("setup", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)["containers_started"])
+        self.assertEqual(events, ["health", "connect", "catalog"])
+        self.assertEqual(run.call_args.args[0][-3:], ["up", "-d", "--build"])
+        cuai.assert_called_once()
+        download.assert_called_once()
+
+    def test_setup_skips_cuai_connect_when_deployment_unhealthy(self):
+        with patch.object(deploy, "download_runtime", return_value=(self.archive, self.sha256)), \
+                patch.object(deploy, "docker_environment"), patch.object(deploy.subprocess, "run"), \
+                patch.object(deploy, "health", side_effect=RuntimeError("健康检查失败")), patch("sync.connect") as cuai:
+            rc, _, err = self.cli("setup", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 1)
+        self.assertIn("健康检查失败", err)
+        cuai.assert_not_called()
 
     def test_historical_archive_cannot_be_prepared_or_deployed(self):
         with patch.object(deploy, "BLOCKED_ARCHIVE_SHA256", {self.sha256}):

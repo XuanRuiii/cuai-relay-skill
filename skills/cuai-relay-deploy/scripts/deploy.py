@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Prepare and deploy an explicitly supplied CUAI relay distribution."""
+"""Download, verify, and deploy the CUAI relay distribution."""
 import argparse
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -15,10 +16,15 @@ import sys
 import tempfile
 import time
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
 MARKER = ".cuai-install.json"
+RELEASE_DOWNLOAD = "https://github.com/XuanRuiii/cuai-relay-skill/releases/download"
+# The release maintainer sets (tag, asset filename, SHA-256) after artifact review.
+OFFICIAL_RUNTIME = None
+RUNTIME_MAX_BYTES = 512 * 1024 * 1024
 DEPLOY_ENV = ("ADMIN_EMAIL", "ADMIN_PASSWORD", "POSTGRES_PASSWORD", "JWT_SECRET",
               "TOTP_ENCRYPTION_KEY", "PORT", "BIND_HOST")
 LEGACY_ARCHIVE_NOTICE = "此站由旧版技能准备，安装记录缺少新版发行包校验标记。请先核查原发行包，再另行处理迁移。"
@@ -30,6 +36,41 @@ BLOCKED_ARCHIVE_SHA256 = frozenset({
     "91d428cab6f7b59ca25210539e0d8655d280992b83ffd99c3238eb567c268ea5",  # 2.1.0-rc1
     "f799e2e0509420d67b895d8150c240af28f0a5f3e3dd4b9b4285aa5cd795ddfb",  # 2.1.0-rc2 local candidate
 })
+
+
+class RuntimeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urlsplit(newurl)
+        if (parts.scheme != "https" or parts.hostname not in {
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+        } or parts.username is not None or parts.port not in (None, 443)):
+            raise RuntimeError("官方运行包下载被重定向到非 GitHub 下载地址。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download_runtime(directory):
+    if OFFICIAL_RUNTIME is None:
+        raise RuntimeError("当前 Skill 尚未绑定通过审查的 CUAI 运行包，自动部署暂不可用。")
+    tag, filename, expected = OFFICIAL_RUNTIME
+    if expected in BLOCKED_ARCHIVE_SHA256:
+        raise ValueError(BLOCKED_ARCHIVE_NOTICE)
+    url = f"{RELEASE_DOWNLOAD}/{tag}/{filename}"
+    archive = directory / filename
+    try:
+        with urllib.request.build_opener(RuntimeRedirect()).open(url, timeout=30) as response:
+            with archive.open("xb") as output:
+                size = 0
+                while block := response.read(1024 * 1024):
+                    size += len(block)
+                    if size > RUNTIME_MAX_BYTES:
+                        raise ValueError("官方运行包超过下载大小限制。")
+                    output.write(block)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise RuntimeError(f"官方运行包下载失败（HTTP {error.code}）。") from None
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException):
+        raise RuntimeError("官方运行包下载中断，请检查到 GitHub 的网络后重试。") from None
+    return archive, expected
 
 
 def digest(path):
@@ -85,14 +126,20 @@ def prepare(target, email, port, bind, archive=None, sha256=None):
             if arg is not None and str(arg) != values[key]:
                 raise ValueError("参数与现有配置不同；脚本不会覆盖账号或监听配置。")
         return marker, values
-    if archive is None:
-        raise ValueError("新建站点需要已审查的本地 --archive 和独立取得的 --sha256。")
     if not email or "@" not in email or any(c.isspace() for c in email) or "=" in email:
         raise ValueError("首次配置需要有效的 --admin-email。")
     port = 8080 if port is None else port
     bind = "127.0.0.1" if bind is None else bind
     if not 1 <= port <= 65535 or ipaddress.ip_address(bind).version != 4:
         raise ValueError("需要有效端口和 IPv4 监听地址。")
+    if archive is not None:
+        return prepare_new(target, email, port, bind, archive, sha256)
+    with tempfile.TemporaryDirectory(prefix="cuai-runtime-") as tmp:
+        archive, sha256 = download_runtime(Path(tmp))
+        return prepare_new(target, email, port, bind, archive, sha256)
+
+
+def prepare_new(target, email, port, bind, archive, sha256):
     package = verify(archive, sha256)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".cuai-prepare-", dir=target.parent) as tmp:
@@ -182,7 +229,7 @@ def health(values, timeout):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["doctor", "prepare", "deploy", "status"])
+    p.add_argument("action", choices=["doctor", "prepare", "deploy", "setup", "status"])
     p.add_argument("--target", type=Path, default=Path.cwd() / "cuai-relay")
     p.add_argument("--admin-email")
     p.add_argument("--archive", type=Path, help="reviewed local ZIP on the deployment host")
@@ -190,11 +237,17 @@ def main():
     p.add_argument("--port", type=int)
     p.add_argument("--bind")
     p.add_argument("--health-timeout", type=int, default=120)
+    p.add_argument("--session-file", type=Path, help="private CUAI login session file for setup")
+    p.add_argument("--session-kind", choices=["browser", "native"])
+    p.add_argument("--auto-sync", action="store_true", help="enable 60-second systemd sync after setup")
     a = p.parse_args()
     if a.health_timeout < 1:
         p.error("--health-timeout must be positive")
     if a.action in {"doctor", "status"} and (a.archive is not None or a.sha256 is not None):
-        p.error("--archive and --sha256 are supported only by prepare and deploy")
+        p.error("--archive and --sha256 are supported only by prepare, deploy and setup")
+    if a.action != "setup" and (a.session_file or a.session_kind or a.auto_sync):
+        p.error("--session-file, --session-kind and --auto-sync require setup")
+    start = a.action in {"deploy", "setup"}
     try:
         if a.action == "doctor":
             print(json.dumps({"docker_engine": docker_environment(), "compose": "available"}))
@@ -216,10 +269,10 @@ def main():
         elif not result["local_archive_verified"]:
             notice = LEGACY_ARCHIVE_NOTICE
         if notice:
-            if a.action == "deploy":
+            if start:
                 raise ValueError(notice)
             print(notice, file=sys.stderr)
-        if a.action == "deploy":
+        if start:
             docker_environment()
             subprocess.run(compose(target, marker) + ["config", "--quiet"], check=True)
             subprocess.run(compose(target, marker) + ["up", "-d", "--build"], check=True)
@@ -228,6 +281,18 @@ def main():
             docker_environment()
             subprocess.run(compose(target, marker) + ["ps"], check=True)
             result["health_url"] = health(values, 1)
+        if a.action == "setup":
+            from sync import catalog, connect, install_service
+
+            print("本站已启动，管理入口 " + result["login_url"]
+                  + "，凭据文件 " + result["private_credentials_file"], file=sys.stderr)
+            try:
+                result["sync"] = connect(target, a.session_file, 365, session_kind=a.session_kind)
+                result["catalog"] = catalog(target)
+                if a.auto_sync:
+                    result["auto_sync"] = install_service(target, 60)
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+                raise RuntimeError("本站已保留，一键配置未完成。解决问题后重复运行 setup。原因：" + str(error)) from None
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:

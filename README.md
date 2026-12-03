@@ -2,13 +2,24 @@
 
 下游站主从 CUAI 已授权的公开号池中自选接入，在本站独立定价。Skill 使用 CUAI 签发的安装令牌读取公开目录和实扣，并为已选号池创建或复用 CUAI 模型 Key。下游模型连接使用 CUAI 公开网关。
 
-**`v1.1.0-rc4` 是 Skill 源码预览。** 实际接入需要 CUAI 主站启用 v2 接口，以及通过审查的 CUAI 专用 backend192 下游运行包。CUAI 生产 v2 接口尚未开放。本次预览不附下游运行包或 v2 后端补丁。
+**最近打标签的版本 `v1.1.0-rc4` 是 Skill 源码预览。** 当前源码新增一键部署与接入入口。自动部署要等维护者审查并绑定下游运行包，实际接入要等 CUAI 主站启用 v2。当前两项均待就绪。
 
 ```sh
 gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0-rc4 --agent codex --scope user
 ```
 
 接入方式见 [Skill 入口](skills/cuai-relay-deploy/SKILL.md)，主站与下游运行版要求见 [CUAI 主站配置](skills/cuai-relay-deploy/references/cuai-main.md)。已经安装旧预览的站点见 [迁移说明](skills/cuai-relay-deploy/references/onboarding.md)。
+
+## 一键部署与接入
+
+正式运行包绑定且主站 v2 开放后，在部署主机用包含 `setup` 的版本运行下面一条命令。将 `<skill-dir>` 换成 Skill 的安装目录。
+
+```sh
+python3 <skill-dir>/scripts/deploy.py setup \
+  --target /opt/cuai-relay --admin-email owner@example.com
+```
+
+脚本从 GitHub 下载固定版本运行包、验证 SHA-256、启动本站并接入 CUAI。本人在网页完成注册或登录与验证，授权后可查看公开号池。站主自己选号池、定售价并启用。 [部署说明](skills/cuai-relay-deploy/references/deployment.md)
 
 ## 下游站主操作
 
@@ -18,7 +29,7 @@ gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0-rc4 --agent
 
 ## 部署前提
 
-新站需要独立审查的下游 ZIP 和可信 SHA-256。发布维护者检查实际制品中的源码、编译产物、前端与运维文件。旧完整包含供应商地址线索，不能用于该保密部署。部署步骤见 [部署说明](skills/cuai-relay-deploy/references/deployment.md)。
+新站需要 Linux amd64 Docker Engine 和 Compose。发布维护者审查实际下游运行包的源码、编译产物、前端与运维文件，并固定版本与 SHA-256。旧完整包带有供应商地址线索，部署入口会拒绝已识别的旧包。
 
 [验证记录](VALIDATION.md) 包含本版及此前预览的测试范围。
 
