@@ -1,6 +1,6 @@
 # CUAI Relay Sync API v1
 
-CUAI 主站和本站均须运行兼容的 backend192 同步 API。先执行 `sync.py preflight --target <dir>`，只有本站地址时可用 `sync.py preflight --local-url <url>`。主站目录和本站授权路由的匿名探测均应返回 401。登录后以 `connect` 或 `once` 的结果验收同步。
+CUAI 主站和本站均须运行兼容的 backend192 同步 API。先执行 `sync.py preflight --target <dir>`，只有本站地址时用 `sync.py preflight --local-url <url>`。主站目录和本站授权路由的匿名探测均应返回 `401`。登录后以 `connect` 或 `once` 的结果验收。主站待配置时见 [CUAI 主站配置](cuai-main.md)。
 
 ## 首次注册与授权
 
@@ -10,9 +10,9 @@ CUAI 主站和本站均须运行兼容的 backend192 同步 API。先执行 `syn
 {"access_token":"本人短期会话"}
 ```
 
-原生 JWT 使用 `/api/v1/relay/authorizations`。CUAI 浏览器会话使用 `/api/user/relay/authorizations`，会话文件增加 `"kind":"browser"`。脚本对该路径发送 CUAI Origin，不跨站转发会话。主站密码不进入公开技能或发行包。
+原生 JWT 使用 `/api/v1/relay/authorizations`。CUAI 浏览器会话使用 `/api/user/relay/authorizations`，会话文件增加 `"kind":"browser"`，并向 CUAI 发送本站点要求的 Origin。会话只发往 CUAI 公开网关。
 
-交互输入默认使用浏览器会话，原生 JWT 输入增加 `--session-kind native`。`connect` 发现已有授权文件时直接复用。已有凭据撤销或过期后，通过账户会话撤销旧安装授权，再用同一站点名称运行 `authorize` 换取新凭据。浏览器一键授权码和自动获取短期会话没有部署入口。
+交互输入默认使用浏览器会话，原生 JWT 输入增加 `--session-kind native`。`connect` 发现已有授权文件时直接复用。续期时通过账号会话撤销旧授权，再用同一站点名称运行 `authorize` 换取新凭据。当前首次接入使用正常登录后取得的短期会话。
 
 `POST .../authorizations` 接收：
 
@@ -20,7 +20,7 @@ CUAI 主站和本站均须运行兼容的 backend192 同步 API。先执行 `syn
 {"name":"本站安装名称","manage_keys":true,"expires_in_days":365}
 ```
 
-返回一次性可见的 `data.token` 和到期时间。服务端只存 SHA-256；目标主机 `.cuai-sync-authorization.json` 权限为 0600。不能把 `manage_keys:true` 称为只读授权。
+返回一次性可见的 `data.token` 和到期时间。服务端保存 SHA-256，目标站点的 `.cuai-sync-authorization.json` 权限为 `0600`。`manage_keys:true` 授权为本安装创建或复用号池模型 Key。
 
 `GET .../authorizations` 列出本人的安装授权，`DELETE .../authorizations/{id}` 撤销。撤销立即阻止该授权继续读取目录、价卡和管理 Key；已经产生的模型 Key 仍可在 CUAI Key 页面单独管理。
 
@@ -36,11 +36,11 @@ CUAI 主站和本站均须运行兼容的 backend192 同步 API。先执行 `syn
 
 目录响应包括 `schema_version:1`、`complete:true`、`revision`、`user_id`、`currency:"USD"`、`generated_at`、`effective_at` 和 `groups`。
 
-号池来自本账号可绑定且在 CUAI 目录配置了可见范围的服务组。快照保留可选的 `pool_type` 和 `pool_types`，显式发布名单决定同步哪些有价卡的模型。自动建 Key 支持 OpenAI、Anthropic 和 Gemini 协议。已删除的托管 Key 只返回 `deleted` 状态，其余号池继续同步。
+号池来自本账号可绑定且在 CUAI 目录配置了可见范围的服务组。目录 `groups[].id` 和 Key 响应 `keys[].group_id` 使用相同的公开号池 ID，兼容两个字段都使用旧版数字 ID 的后端。快照保留可选的 `pool_type` 和 `pool_types`。目录仅发布有价卡且可供该账号调用的模型。自动建 Key 支持 OpenAI、Anthropic 和 Gemini 协议。收到 `deleted` 状态时，脚本停用该 Key 对应的号池，其余有效号池继续同步。
 
-`pricing` 是已含该采购用户常设费率的单位价，不是 CUAI 内部供货成本。每 Token 单位为 USD/Token，固定价格为 USD/对应计费单位。请求服务档位、推理强度、时间段与缓存规则保留在价卡中；原始客户结算表达式另列 `settlement_rules`。不要再次乘 CUAI 的常设费率。
+`pricing` 是 CUAI 对该下游账号的应付单位价，已经包含该账号常设费率。每 Token 单位为 USD/Token，固定价格为 USD/对应计费单位。技能按明确字段构造下游价卡，保留适用的服务档位、推理强度、时间段和缓存规则。旧版主站目录可能带原始对客结算表达式 `settlement_rules`，该字段不会写入本站价卡。
 
-`effective_at` 是这次确认当前合同的时刻，`source_updated_at` 是源分组更新时间；二者不声称给出所有历史调价的精确生效时刻。历史逐笔结算以 `actual_cost` 为准，不用新价卡重算或改写旧账单。
+`effective_at` 是这次确认当前价卡的时刻，`source_updated_at` 是源分组更新时间。历史逐笔结算以 `actual_cost` 为准。
 
 ## 本站写入与售价
 

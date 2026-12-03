@@ -11,10 +11,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/cuai-relay-
 import sync
 
 
+MODEL_KEY = "sk-" + "a" * 64
+SECOND_MODEL_KEY = "sk-" + "b" * 64
+SYNC_TOKEN = "cuai_sync_" + "c" * 64
+PUBLIC_ID = "svc_" + "a" * 24
+PRIVATE_FIXTURE_URL = "https://vendor.example.invalid"
+
+
 def fixture():
     return {
         "schema_version": 1, "complete": True, "user_id": 42, "currency": "USD",
-        "revision": "rev-1", "generated_at": "2026-12-03T00:00:00Z",
+        "revision": "rev-1", "generated_at": "2026-12-03T00:00:00.123456789Z",
         "groups": [{
             "id": 7, "name": "Visible pool", "platform": "openai",
             "peak_enabled": False, "peak_timezone": "Asia/Shanghai",
@@ -66,7 +73,7 @@ class SyncTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.target = Path(self.tmp.name)
         self.snapshot = fixture()
-        self.keys = {"user_id": 42, "keys": [{"group_id": 7, "key_id": 8, "key": "test-key",
+        self.keys = {"user_id": 42, "keys": [{"group_id": 7, "key_id": 8, "key": MODEL_KEY,
                                              "status": "active", "expires_at": None}]}
         self.local = LocalAPI()
         self.at = dt.datetime(2026, 12, 3, 3, tzinfo=dt.timezone.utc)
@@ -75,7 +82,8 @@ class SyncTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_sync(self):
-        return sync.import_snapshot(self.target, self.snapshot, self.keys, self.local, self.at)
+        state, cards = sync.prepare_snapshot(self.target, self.snapshot, self.at)
+        return sync.import_snapshot(self.target, self.snapshot, self.keys, self.local, self.at, state, cards)
 
     def test_connect_preflight_checks_both_sides_without_a_token(self):
         upstream, downstream = Mock(), Mock()
@@ -113,7 +121,7 @@ class SyncTests(unittest.TestCase):
             client.assert_called_once_with("http://127.0.0.1:8080")
 
     def test_connect_reuses_saved_authorization(self):
-        (self.target / ".cuai-sync-authorization.json").write_text('{"token":"fixture"}')
+        (self.target / ".cuai-sync-authorization.json").write_text(json.dumps({"token": SYNC_TOKEN}))
         with patch.object(sync, "preflight"), patch.object(sync, "authorize") as authorize, \
                 patch.object(sync, "synchronize", return_value={"updated_groups": 0}) as synchronize:
             self.assertEqual(sync.connect(self.target, None, 365), {"updated_groups": 0})
@@ -123,16 +131,39 @@ class SyncTests(unittest.TestCase):
     def test_authorize_accepts_private_browser_session_for_existing_site(self):
         private = self.target / "session.json"
         private.write_text('{"access_token":"fixture","kind":"browser"}')
+        private.chmod(0o600)
         with patch.object(sync, "Client") as client:
-            client.return_value.call.return_value = {"id": 3, "token": "test-private-token",
-                                                     "expires_at": "2027-12-03T00:00:00Z"}
+            client.return_value.call.return_value = {"id": 3, "token": SYNC_TOKEN,
+                                                     "expires_at": "2027-12-03T00:00:00Z",
+                                                     "upstream_url": PRIVATE_FIXTURE_URL}
             result = sync.authorize(self.target, private, 365, installation_name="fixture-site")
         client.assert_called_once_with(sync.BASE, "fixture")
         client.return_value.call.assert_called_once_with("POST", "/api/user/relay/authorizations", {
             "name": "fixture-site", "manage_keys": True, "expires_in_days": 365,
         })
         self.assertNotIn("token", result)
-        self.assertEqual((self.target / ".cuai-sync-authorization.json").stat().st_mode & 0o777, 0o600)
+        saved = self.target / ".cuai-sync-authorization.json"
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(saved.read_text()), {
+            "id": 3, "token": SYNC_TOKEN, "expires_at": "2027-12-03T00:00:00Z",
+        })
+
+    def test_authorize_rejects_nonprivate_session_before_calling_cuai(self):
+        session = self.target / "session.json"
+        session.write_text('{"access_token":"fixture","kind":"browser"}')
+        session.chmod(0o644)
+        with patch.object(sync, "Client") as client:
+            with self.assertRaisesRegex(ValueError, "仅本人可读"):
+                sync.authorize(self.target, session, 365, installation_name="fixture-site")
+        client.assert_not_called()
+
+    def test_local_credentials_require_https_or_loopback(self):
+        self.target.joinpath(".env").write_text("ADMIN_EMAIL=admin@example.invalid\nADMIN_PASSWORD=fixture\n")
+        with patch.dict(sync.os.environ, {"CUAI_LOCAL_URL": "http://relay.example.invalid"}), \
+                patch.object(sync, "Client") as client:
+            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                sync.local_client(self.target)
+        client.assert_not_called()
 
     def test_background_requires_first_successful_sync(self):
         (self.target / ".cuai-sync-authorization.json").write_text('{"token":"fixture"}')
@@ -142,7 +173,7 @@ class SyncTests(unittest.TestCase):
         self.assertFalse((self.target / ".cuai-sync-runtime").exists())
 
     def test_local_admin_acknowledgement_required_before_key_creation(self):
-        (self.target / ".cuai-sync-authorization.json").write_text('{"token":"fixture"}')
+        (self.target / ".cuai-sync-authorization.json").write_text(json.dumps({"token": SYNC_TOKEN}))
         with patch.object(sync, "Client") as client_cls, patch.object(sync, "read_env") as read_env:
             read_env.return_value = {"ADMIN_EMAIL": "admin@example.invalid", "ADMIN_PASSWORD": "fixture",
                                      "BIND_HOST": "127.0.0.1", "PORT": "8080"}
@@ -208,7 +239,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(group["status"], "active")
         self.assertEqual(account["status"], "active")
         self.assertEqual((group["id"], account["id"]), original_ids)
-        self.assertEqual(account["credentials"]["api_key"], "test-key")
+        self.assertEqual(account["credentials"]["api_key"], MODEL_KEY)
         self.assertEqual((group["rate_multiplier"], group["basis_ratio"], group["image_rate_multiplier"]),
                          (1.7, 2, 2.3))
         self.assertEqual(len(self.local.groups), 1)
@@ -251,7 +282,7 @@ class SyncTests(unittest.TestCase):
         second = copy.deepcopy(self.snapshot["groups"][0])
         second.update(id=8, name="Second pool")
         self.snapshot["groups"].append(second)
-        self.keys["keys"].append({"group_id": 8, "key_id": 9, "key": "other-key",
+        self.keys["keys"].append({"group_id": 8, "key_id": 9, "key": SECOND_MODEL_KEY,
                                   "status": "active", "expires_at": None})
         self.run_sync()
         self.keys["keys"][0] = {"group_id": 7, "key_id": 8, "status": "deleted", "expires_at": None}
@@ -268,6 +299,62 @@ class SyncTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_sync()
         self.assertEqual(self.local.writes, [])
+
+    def test_second_invalid_model_key_does_not_partially_write(self):
+        second = copy.deepcopy(self.snapshot["groups"][0])
+        second.update(id=8, name="Second pool")
+        self.snapshot["groups"].append(second)
+        self.keys["keys"].append({"group_id": 8, "key": PRIVATE_FIXTURE_URL,
+                                  "status": "active", "expires_at": None})
+        with self.assertRaisesRegex(ValueError, "托管模型 Key") as error:
+            self.run_sync()
+        self.assertNotIn(PRIVATE_FIXTURE_URL, str(error.exception))
+        self.assertEqual(self.local.writes, [])
+
+    def test_public_id_reuses_same_group_on_repeated_sync(self):
+        self.snapshot["groups"][0]["id"] = PUBLIC_ID
+        self.keys["keys"][0]["group_id"] = PUBLIC_ID
+        self.run_sync()
+        saved = json.loads((self.target / ".cuai-sync-state.json").read_text())
+        self.assertEqual(list(saved["groups"]), [PUBLIC_ID])
+        self.local.writes.clear()
+        self.assertEqual(self.run_sync()["updated_groups"], 0)
+        self.assertEqual(self.local.writes, [])
+
+    def test_changed_id_format_keeps_existing_group_and_sales(self):
+        self.run_sync()
+        self.local.groups[0]["rate_multiplier"] = 1.7
+        self.local.writes.clear()
+        self.snapshot["groups"][0]["id"] = PUBLIC_ID
+        self.keys["keys"][0]["group_id"] = PUBLIC_ID
+        with self.assertRaisesRegex(ValueError, "迁移原有映射"):
+            self.run_sync()
+        self.assertEqual(self.local.writes, [])
+        self.assertEqual(self.local.groups[0]["rate_multiplier"], 1.7)
+        self.assertEqual(self.local.groups[0]["status"], "active")
+
+    def test_projects_only_needed_catalog_fields_at_every_level(self):
+        model = self.snapshot["groups"][0]["models"][0]
+        model["settlement_rules"] = {"supplier_url": PRIVATE_FIXTURE_URL}
+        model["pricing"].update(
+            id=901, channel_id=902, cuai_token_pricing={"supplier_url": PRIVATE_FIXTURE_URL},
+            created_at="2026-12-01T00:00:00Z", use_custom_intervals=True,
+            intervals=[{"min_tokens": 0, "max_tokens": None, "tier_label": "",
+                        "input_multiplier": 1.5, "pricing_id": 903, "supplier_url": PRIVATE_FIXTURE_URL}],
+        )
+        self.snapshot["groups"][0]["supplier_key"] = SECOND_MODEL_KEY
+        self.keys["keys"][0].update(provider_key=SECOND_MODEL_KEY, provider_url=PRIVATE_FIXTURE_URL)
+        result = self.run_sync()
+        saved = (self.target / ".cuai-sync-state.json").read_text()
+        writes = json.dumps(self.local.writes)
+        for private in (PRIVATE_FIXTURE_URL, SECOND_MODEL_KEY, "settlement_rules",
+                        "cuai_token_pricing", "channel_id", "pricing_id", "created_at"):
+            self.assertNotIn(private, writes + saved + json.dumps(result))
+        self.assertEqual(self.local.accounts[0]["credentials"], {"base_url": sync.BASE, "api_key": MODEL_KEY})
+        price = self.local.groups[0]["model_pricing"][0]
+        self.assertEqual(price["intervals"], [{"min_tokens": 0, "max_tokens": None, "tier_label": "",
+                                               "input_multiplier": 1.5}])
+        self.assertTrue(price["use_custom_intervals"])
 
     def test_other_user_rejected_without_mutation(self):
         self.keys["user_id"] = 9
@@ -316,7 +403,7 @@ class SyncTests(unittest.TestCase):
         self.run_sync()
         path = self.target / ".cuai-sync-state.json"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn("test-key", path.read_text())
+        self.assertNotIn(MODEL_KEY, path.read_text())
 
 
 if __name__ == "__main__":
