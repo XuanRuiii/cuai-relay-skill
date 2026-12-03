@@ -20,6 +20,8 @@ import zipfile
 
 RELEASE = Path(__file__).resolve().parent.parent / "references/release.json"
 MARKER = ".cuai-install.json"
+DEPLOY_ENV = ("ADMIN_EMAIL", "ADMIN_PASSWORD", "POSTGRES_PASSWORD", "JWT_SECRET",
+              "TOTP_ENCRYPTION_KEY", "PORT", "BIND_HOST")
 
 
 def digest(path):
@@ -56,28 +58,41 @@ def download(release, parent):
     return dest
 
 
-def read_env(target):
+def read_env(target, required=DEPLOY_ENV):
     values = dict(line.split("=", 1) for line in (target / ".env").read_text().splitlines()
                   if line and not line.startswith("#") and "=" in line)
-    required = ["ADMIN_EMAIL", "ADMIN_PASSWORD", "POSTGRES_PASSWORD", "JWT_SECRET",
-                "TOTP_ENCRYPTION_KEY", "PORT", "BIND_HOST"]
-    if any(not values.get(key) for key in required):
-        raise ValueError("现有 .env 缺少必要配置；请恢复原配置，脚本不会重置密钥。")
+    missing = [key for key in required if not values.get(key)]
+    if missing:
+        raise ValueError("现有 .env 缺少配置项 " + ", ".join(missing))
     return values
 
 
-def installed(target, release):
+def installed(target, expected_sha256=None):
     marker = json.loads((target / MARKER).read_text())
-    if marker["release_sha256"] != release["sha256"]:
+    if (not isinstance(marker, dict)
+            or not re.fullmatch(r"[0-9a-f]{64}", str(marker.get("release_sha256", "")))
+            or not re.fullmatch(r"cuai-[a-z0-9-]+-[0-9a-f]{8}", str(marker.get("project_name", "")))
+            or not (target / "compose.yaml").is_file()):
+        raise ValueError("现有安装标记或部署文件无效。")
+    if expected_sha256 is not None and marker["release_sha256"] != expected_sha256:
         raise ValueError("现有目录属于其他发行版本，不能直接覆盖升级。")
     return marker, read_env(target)
 
 
-def prepare(target, email, port, bind, release, archive=None):
-    if target.exists():
+def prepare(target, email, port, bind, release=None, archive=None, sha256=None):
+    existing = target.exists()
+    if sha256 is not None:
+        if archive is None or not re.fullmatch(r"[0-9A-Fa-f]{64}", sha256):
+            raise ValueError("--sha256 需要同时指定 --archive，并提供 64 位十六进制校验值。")
+        release = {"sha256": sha256.lower()}
+    elif release is None and (archive is not None or not existing):
+        release = json.loads(RELEASE.read_text())
+    if existing:
         if not (target / MARKER).is_file():
             raise ValueError("目标目录已存在且不属于本技能，请使用新的目录。")
-        marker, values = installed(target, release)
+        marker, values = installed(target, release["sha256"] if archive is not None else None)
+        if archive is not None:
+            verify(archive, release)
         for arg, key in [(email, "ADMIN_EMAIL"), (port, "PORT"), (bind, "BIND_HOST")]:
             if arg is not None and str(arg) != values[key]:
                 raise ValueError("参数与现有配置不同；脚本不会覆盖账号或监听配置。")
@@ -97,9 +112,18 @@ def prepare(target, email, port, bind, release, archive=None):
     with tempfile.TemporaryDirectory(prefix=".cuai-prepare-", dir=target.parent) as tmp:
         folder = Path(tmp) / "site"
         folder.mkdir()
-        prefix = release["archive_root"] + "/"
         seen = set()
         with zipfile.ZipFile(package) as z:
+            if sha256 is None:
+                root = release["archive_root"]
+            else:
+                roots = {name.partition("/")[0] for name in z.namelist()}
+                if len(roots) != 1 or roots.intersection({"", ".", ".."}):
+                    raise ValueError("本地发行包须包含单一根目录。")
+                root = roots.pop()
+            prefix = root + "/"
+            if prefix + "compose.yaml" not in z.namelist():
+                raise ValueError("发行包根目录缺少 compose.yaml。")
             for entry in z.infolist():
                 path = PurePosixPath(entry.filename)
                 if (not entry.filename.startswith(prefix) or path.is_absolute()
@@ -178,27 +202,31 @@ def main():
     p.add_argument("action", choices=["doctor", "prepare", "deploy", "status"])
     p.add_argument("--target", type=Path, default=Path.cwd() / "cuai-relay")
     p.add_argument("--admin-email")
-    p.add_argument("--archive", type=Path)
+    p.add_argument("--archive", type=Path, help="local ZIP on the deployment host")
+    p.add_argument("--sha256", help="expected SHA-256 of a custom --archive")
     p.add_argument("--port", type=int)
     p.add_argument("--bind")
     p.add_argument("--health-timeout", type=int, default=120)
     a = p.parse_args()
     if a.health_timeout < 1:
         p.error("--health-timeout must be positive")
+    if a.action in {"doctor", "status"} and (a.archive is not None or a.sha256 is not None):
+        p.error("--archive and --sha256 are supported only by prepare and deploy")
     try:
         if a.action == "doctor":
             print(json.dumps({"docker_engine": docker_environment(), "compose": "available"}))
             return 0
-        release = json.loads(RELEASE.read_text())
         target = a.target.expanduser().resolve()
         if a.action in {"deploy", "status"}:
             docker_environment()
         if a.action == "status":
-            marker, values = installed(target, release)
+            marker, values = installed(target)
         else:
-            marker, values = prepare(target, a.admin_email, a.port, a.bind, release, a.archive)
+            marker, values = prepare(target, a.admin_email, a.port, a.bind,
+                                     archive=a.archive, sha256=a.sha256)
         result = {"target": str(target), "private_credentials_file": str(target / ".env"),
                   "login_url": base_url(values), "admin_email": values["ADMIN_EMAIL"],
+                  "release_sha256": marker["release_sha256"],
                   "real_model_call_verified": False, "containers_started": False}
         if a.action == "deploy":
             subprocess.run(compose(target, marker) + ["config", "--quiet"], check=True)

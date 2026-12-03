@@ -1,4 +1,6 @@
-# CUAI 账号与号池接入
+# 旧版 CUAI 单次接入
+
+本页用于明确要求使用 `onboard.py` 的旧版站点。基于 backend192 的持续同步使用 [授权与同步](sync-api.md)。
 
 ## 两个后台的关系
 
@@ -52,9 +54,5 @@ python3 <skill-dir>/scripts/onboard.py \
 每次创建后将 CUAI `group_id`、本站分组 ID 和连接 ID 的对应关系写入私有映射。再次执行先查映射及现存对象，避免重名新建。只读取、更新本安装实例的对象。
 
 最后在本站读取模型目录，按用户要求创建下游 Key，并用最小真实请求验证。模型目录可用不代表余额足够；权限、订阅或余额不足时保留具体失败原因，不自动充值。
-
-## 后续优化
-
-若要让首次接入更接近“一键授权”，CUAI 服务端可新增短期、一次性的安装授权码，明确显示账号和授权号池范围，再由技能兑换。当前发行包没有该接口，不能假装已实现，也不能将主站管理员 Token 作为替代。
 
 协议依据：发行包 `backend/internal/server/routes/user.go`、`handler/api_key_handler.go`、`service/api_key_group_routing.go`、`handler/cuai_registration_handler.go`。服务端以后变更接口时，以实际返回和更新后的源码为准。

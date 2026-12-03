@@ -1,30 +1,30 @@
 # CUAI 下游中转站技能
 
-下游用 Codex 下载固定发行包、配置独立站点，并协助连接自己有权使用的 CUAI 号池。
+使用 Codex 接入基于 CUAI backend192 的独立下游站点，并同步账号有权使用的 CUAI 号池。
 
-长期同步候选版 **v1.1.0-rc1** 增加独立安装授权、号池 Key 自动创建、模型上下架和采购价同步。它需要 CUAI 主站和下游同时部署 [服务端补丁](server-patch/README.md)。截至本候选版制作时，CUAI 主站新接口尚未上线，不要把候选版当成已完成生产联调的版本。
+技能预览版 **v1.1.0-rc2** 支持匿名检查两端接口、首次授权、自动建 Key，以及持续同步模型上下架和采购价。主站与下游都需要开放兼容的 backend192 同步接口。
 
 ## 安装
 
 体验候选版，使用支持 `gh skill` 的 GitHub CLI：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0-rc1 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0-rc2 --agent codex --scope user
 ```
 
 或者告诉 Codex：
 
-> 使用 $skill-installer 从 XuanRuiii/cuai-relay-skill 的 v1.1.0-rc1 安装 skills/cuai-relay-deploy。
+> 使用 $skill-installer 从 XuanRuiii/cuai-relay-skill 的 v1.1.0-rc2 安装 skills/cuai-relay-deploy。
 
 下一轮告诉 Codex：
 
-> 使用 $cuai-relay-deploy，在 user@server 的 /opt/cuai-relay 部署中转站，管理员邮箱为我的邮箱；登录 CUAI 后配置我的全部可用号池。
+> 使用 $cuai-relay-deploy 检查我现有的 CUAI 下游站点。两端接口就绪后，协助我授权并同步全部可用号池和采购价。
 
-替换示例主机、目录和邮箱。首次注册或登录时，下游本人完成邮箱验证码、图形验证码和双因素验证，后续步骤交给技能执行。
+新建站点时，提供部署主机、目录、管理员邮箱以及可信的 backend192 下游 ZIP 和 SHA-256。首次注册或登录时，下游本人完成邮箱验证码、图形验证码和双因素验证。
 
 ## 自动化范围
 
-- 固定版本下载和 SHA-256 校验。
+- 现有站点匿名预检，或使用提供的 ZIP 和 SHA-256 准备新站。
 - 生成独立站点管理员密码、数据库密码、JWT 与 TOTP 密钥，保存在权限为 `0600` 的 `.env`。
 - 使用 Docker Compose 启动并检查 HTTP 健康；重复运行保留原配置。
 - 用户完成登录授权后，为其全部受支持的可用号池创建个人 Key；一池一 Key，重复执行复用。
@@ -47,9 +47,9 @@ gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0-rc1 --agent
 
 ## 发布与验证
 
-稳定版 v1.0.1 提供一次性配置；候选版 v1.1.0-rc1 配套运行包 2.1.0-rc1。技能固定对应运行包的 SHA-256，不自动追随未知版本。
+v1.1.0-rc2 更新技能源码和测试。旧版 v1.1.0-rc1 关联的 2.1.0-rc1 运行包用于旧版流程。新版首次同步以两端接口实测为准。
 
-[VALIDATION.md](VALIDATION.md) 列出本次真实验证范围。原发行包未完成 Docker 首次建库和真实模型调用验证，目标服务器仍需完成实际验收。
+[VALIDATION.md](VALIDATION.md) 记录技能测试、backend192 隔离联调和生产接口状态。
 
 ## 许可
 

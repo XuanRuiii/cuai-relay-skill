@@ -4,6 +4,7 @@ import argparse
 import copy
 import datetime as dt
 import fcntl
+from getpass import getpass
 import hashlib
 import json
 import math
@@ -17,7 +18,7 @@ import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
 
-from deploy import read_env, base_url
+from deploy import MARKER, read_env, base_url
 from onboard import NoRedirect, save_private, BASE
 
 SUPPORTED = {"openai", "anthropic", "gemini"}
@@ -30,6 +31,15 @@ class Client:
         self.url = url.rstrip("/")
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
+
+    def status(self, path):
+        request = urllib.request.Request(self.url + path, headers={"Accept": "application/json"})
+        try:
+            with self.opener.open(request, timeout=10) as response:
+                return response.status
+        except urllib.error.HTTPError as error:
+            error.close()
+            return error.code
 
     def call(self, method, path, payload=None, idem=None):
         headers = {"Accept": "application/json"}
@@ -66,13 +76,45 @@ class Client:
             page += 1
 
 
-def authorize(target, session_file, days, readonly=False):
-    session = json.loads(session_file.read_text())
-    marker = json.loads((target / ".cuai-install.json").read_text())
+def preflight(target, downstream_url=None):
+    failures = []
+    routes = [
+        ("CUAI 主站", lambda: BASE, "/api/v1/relay/catalog"),
+        ("本站", lambda: downstream_url or local_url(target), "/api/v1/relay/authorizations"),
+    ]
+    for name, url, path in routes:
+        try:
+            status = Client(url()).status(path)
+        except (OSError, ValueError) as error:
+            failures.append("{}探测失败（{}）".format(name, error))
+            continue
+        if status != 401:
+            failures.append("{}同步接口未就绪（HTTP {}，预期 401）".format(name, status))
+    if failures:
+        raise RuntimeError("；".join(failures))
+    return {"upstream_route": 401, "downstream_route": 401, "authenticated_sync_verified": False}
+
+
+def authorize(target, session_file, days, readonly=False, session_kind=None, installation_name=None):
+    if installation_name is None:
+        marker = target / MARKER
+        if not marker.is_file():
+            raise RuntimeError("手工安装的站点需要提供稳定的 --installation-name。")
+        installation_name = json.loads(marker.read_text())["project_name"]
+    if session_file is not None:
+        session = json.loads(session_file.read_text())
+        kind = session_kind or session.get("kind", "native")
+    else:
+        if not sys.stdin.isatty():
+            raise RuntimeError("需要 --session-file 或本人在交互式终端中私下输入短期登录令牌。")
+        session = {"access_token": getpass("CUAI 短期登录令牌（不回显）：").strip()}
+        kind = session_kind or "browser"
+    if kind not in {"browser", "native"} or not session["access_token"]:
+        raise ValueError("需要有效的 CUAI 登录令牌与 browser/native 会话类型。")
     client = Client(BASE, session["access_token"])
-    route = "/api/user/relay/authorizations" if session.get("kind") == "browser" else "/api/v1/relay/authorizations"
+    route = "/api/user/relay/authorizations" if kind == "browser" else "/api/v1/relay/authorizations"
     auth = client.call("POST", route, {
-        "name": marker["project_name"], "manage_keys": not readonly, "expires_in_days": days,
+        "name": installation_name, "manage_keys": not readonly, "expires_in_days": days,
     })
     save_private(target / ".cuai-sync-authorization.json", auth)
     return {"authorization_id": auth["id"], "expires_at": auth["expires_at"],
@@ -157,13 +199,23 @@ def materialize(group, at):
     return cards
 
 
+def local_url(target):
+    override = os.environ.get("CUAI_LOCAL_URL")
+    if override:
+        return override
+    return base_url(read_env(target, ("BIND_HOST", "PORT")))
+
+
 def local_client(target):
-    env = read_env(target)
-    client = Client(os.environ.get("CUAI_LOCAL_URL", base_url(env)))
+    env = read_env(target, ("ADMIN_EMAIL", "ADMIN_PASSWORD"))
+    client = Client(local_url(target))
     session = client.call("POST", "/api/v1/auth/login", {"email": env["ADMIN_EMAIL"], "password": env["ADMIN_PASSWORD"]})
     if session.get("requires_2fa"):
-        raise RuntimeError("本地管理员启用了二次验证，请为同步服务配置受限管理凭据。")
+        raise RuntimeError("本站管理员登录要求二次验证，当前同步脚本无法完成此登录。")
     client.token = session["access_token"]
+    compliance = client.call("GET", "/api/v1/admin/compliance")
+    if compliance["required"]:
+        raise RuntimeError("请本站管理员登录 {}/native/admin/dashboard，阅读并确认管理员协议后重试。".format(client.url))
     return client
 
 
@@ -191,14 +243,14 @@ def import_snapshot(target, snapshot, key_data, local, at):
         if source["platform"] not in SUPPORTED:
             unsupported.append(gid)
             continue
-        current.add(str(gid))
         link = state["groups"].get(str(gid))
         key = keys[gid]
         if key["status"] != "active" or (key["expires_at"] is not None and dt.datetime.fromisoformat(key["expires_at"].replace("Z", "+00:00")) <= at):
-            current.remove(str(gid))
             continue
         name = "CUAI-{}-{}".format(state["user_id"], gid)
         cards = materialize(source, at)
+        if cards:
+            current.add(str(gid))
         if link is None:
             matching = [g for g in groups if g["name"] == name]
             if len(matching) > 1:
@@ -220,13 +272,20 @@ def import_snapshot(target, snapshot, key_data, local, at):
         group = groups_by_id[link["group_id"]]
         if group["platform"] != source["platform"]:
             raise ValueError("本地号池协议与源号池不一致，需要显式迁移。")
+        pool_categories = {
+            "pool_type": source.get("pool_type", ""),
+            "pool_types": source.get("pool_types", []),
+        }
         signature = hashlib.sha256(json.dumps({
             "cards": cards, "key_id": key["key_id"], "key_hash": hashlib.sha256(key["key"].encode()).hexdigest(),
             "name": source["name"],
             "long_context": source["long_context_pricing_enabled"],
             "allow_images": source["allow_image_generation"], "image_count": source["image_count_billing"],
+            **pool_categories,
         }, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        if link.get("applied_signature") == signature and not link["disabled_by_sync"] and link["account_id"] in accounts_by_id:
+        restore_account = bool(cards) and link["disabled_by_sync"]
+        restore_group = bool(cards) and link.get("group_disabled_by_sync", False)
+        if link.get("applied_signature") == signature and not (restore_account or restore_group) and link["account_id"] in accounts_by_id:
             continue
         credential = {"base_url": BASE, "api_key": key["key"]}
         cost_meta = {
@@ -267,17 +326,20 @@ def import_snapshot(target, snapshot, key_data, local, at):
         group_update = {"name": group["name"], "long_context_pricing_enabled": source["long_context_pricing_enabled"],
                         "allow_image_generation": source["allow_image_generation"], "image_count_billing": source["image_count_billing"],
                         "model_allowlist": {"enabled": bool(cards), "models": [m["name"] for m in source["models"]]}}
-        if not cards:
-            account_update["status"] = "inactive"
-            link["disabled_by_sync"] = True
-        elif link["disabled_by_sync"]:
+        if restore_account:
             account_update["status"] = "active"
-            link["disabled_by_sync"] = False
+        if restore_group:
+            group_update["status"] = "active"
         local.call("PUT", "/api/v1/admin/accounts/" + str(account["id"]), account_update)
         local.call("PUT", "/api/v1/relay/groups/" + str(group["id"]) + "/pricing", {
             "name": source["name"], "revision": snapshot["revision"], "prices": cards,
+            **pool_categories,
         })
         local.call("PUT", "/api/v1/admin/groups/" + str(group["id"]), group_update)
+        if restore_account:
+            link["disabled_by_sync"] = False
+        if restore_group:
+            link["group_disabled_by_sync"] = False
         link["source_name"] = source["name"]
         link["revision"] = snapshot["revision"]
         link["applied_signature"] = signature
@@ -286,11 +348,19 @@ def import_snapshot(target, snapshot, key_data, local, at):
     for gid, link in state["groups"].items():
         if gid in current:
             continue
-        account = accounts_by_id[link["account_id"]] if link["account_id"] is not None else None
-        if account is not None and not link["disabled_by_sync"]:
-            local.call("PUT", "/api/v1/admin/accounts/" + str(account["id"]), {"name": account["name"], "status": "inactive"})
-            link["disabled_by_sync"] = True
-            save_private(state_file, state)
+        group = groups_by_id.get(link["group_id"])
+        account = accounts_by_id.get(link["account_id"])
+        for resource, record, flag in (
+            ("groups", group, "group_disabled_by_sync"),
+            ("accounts", account, "disabled_by_sync"),
+        ):
+            if record is not None and record["status"] == "active":
+                # Persist ownership of the transition before sending the PUT, so
+                # a timeout after the server commits can still be retried safely.
+                link[flag] = True
+                save_private(state_file, state)
+                local.call("PUT", "/api/v1/admin/{}/{}".format(resource, record["id"]),
+                           {"status": "inactive"})
     state["last_success"] = at.isoformat()
     state["revision"] = snapshot["revision"]
     save_private(state_file, state)
@@ -304,15 +374,31 @@ def synchronize(target):
         auth = json.loads((target / ".cuai-sync-authorization.json").read_text())
         client = Client(BASE, auth["token"])
         snapshot = checked_catalog(client.call("GET", "/api/v1/relay/catalog"))
+        local = local_client(target)
         keys = client.call("POST", "/api/v1/relay/keys/reconcile", {})
-        return import_snapshot(target, snapshot, keys, local_client(target), dt.datetime.now(dt.timezone.utc))
+        return import_snapshot(target, snapshot, keys, local, dt.datetime.now(dt.timezone.utc))
+
+
+def connect(target, session_file, days, session_kind=None, installation_name=None):
+    preflight(target)
+    auth = target / ".cuai-sync-authorization.json"
+    authorization = None
+    if not auth.is_file():
+        authorization = authorize(target, session_file, days, session_kind=session_kind,
+                                  installation_name=installation_name)
+    result = synchronize(target)
+    if authorization is not None:
+        result["authorization"] = authorization
+    return result
 
 
 def install_service(target, interval):
     if os.geteuid() != 0 or not shutil.which("systemctl"):
         raise RuntimeError("后台自动同步需要在 Linux 主机以 root 运行 install-service；不会自动提权。")
-    if not (target / ".cuai-sync-authorization.json").is_file():
-        raise RuntimeError("请先完成 authorize 和 once，再安装后台服务。")
+    state = target / ".cuai-sync-state.json"
+    if (not (target / ".cuai-sync-authorization.json").is_file() or not state.is_file()
+            or not json.loads(state.read_text()).get("last_success")):
+        raise RuntimeError("请先成功执行 connect 或 once，再安装后台服务。")
     runtime = target / ".cuai-sync-runtime"
     scripts = runtime / "scripts"
     scripts.mkdir(parents=True, exist_ok=True)
@@ -322,11 +408,13 @@ def install_service(target, interval):
     shutil.copy2(Path(__file__).parent.parent / "references/release.json", runtime / "references/release.json")
     name = "cuai-sync-" + hashlib.sha256(str(target).encode()).hexdigest()[:12]
     # systemd uses its own argument parsing, so quote paths as JSON strings.
-    command = " ".join(json.dumps(v) for v in [sys.executable, str(scripts / "sync.py"), "watch", "--target", str(target), "--interval", str(interval)])
+    command = " ".join(json.dumps(v.replace("%", "%%"), ensure_ascii=False)
+                       for v in [sys.executable, str(scripts / "sync.py"), "watch", "--target", str(target), "--interval", str(interval)])
     unit = (
         "[Unit]\nDescription=CUAI authorized pool and price synchronization\nAfter=network-online.target\n"
         "[Service]\nType=simple\nExecStart=" + command + "\nRestart=on-failure\nRestartSec=30\n"
         "NoNewPrivileges=true\nPrivateTmp=true\nUMask=0077\nEnvironment=PYTHONUNBUFFERED=1\n"
+        "Environment=" + json.dumps("CUAI_LOCAL_URL=" + local_url(target).replace("%", "%%"), ensure_ascii=False) + "\n"
         "[Install]\nWantedBy=multi-user.target\n"
     )
     path = Path("/etc/systemd/system") / (name + ".service")
@@ -340,21 +428,35 @@ def install_service(target, interval):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["authorize", "once", "watch", "install-service"])
-    p.add_argument("--target", required=True, type=Path)
+    p.add_argument("action", choices=["preflight", "connect", "authorize", "once", "watch", "install-service"])
+    p.add_argument("--target", type=Path)
+    p.add_argument("--local-url", help="anonymous preflight for an existing site URL")
     p.add_argument("--session-file", type=Path)
+    p.add_argument("--session-kind", choices=["browser", "native"])
+    p.add_argument("--installation-name")
     p.add_argument("--days", type=int, default=365)
     p.add_argument("--interval", type=int, default=60)
     a = p.parse_args()
-    target = a.target.expanduser().resolve()
+    if a.local_url and a.action != "preflight":
+        p.error("--local-url is only for preflight; set CUAI_LOCAL_URL for authenticated actions")
+    if a.target is None and not (a.action == "preflight" and a.local_url):
+        p.error("--target is required unless preflight has --local-url")
+    target = a.target.expanduser().resolve() if a.target else None
     if a.interval < 10 or a.interval > 3600:
         p.error("--interval must be between 10 and 3600 seconds")
-    if a.action == "authorize" and a.session_file is None:
-        p.error("authorize requires --session-file")
+    if not 1 <= a.days <= 3650:
+        p.error("--days must be between 1 and 3650")
+    if a.action not in {"connect", "authorize"} and (a.session_file or a.session_kind or a.installation_name):
+        p.error("session and installation options require connect or authorize")
     while True:
         try:
-            if a.action == "authorize":
-                result = authorize(target, a.session_file, a.days)
+            if a.action == "preflight":
+                result = preflight(target, a.local_url)
+            elif a.action == "connect":
+                result = connect(target, a.session_file, a.days, a.session_kind, a.installation_name)
+            elif a.action == "authorize":
+                result = authorize(target, a.session_file, a.days, session_kind=a.session_kind,
+                                   installation_name=a.installation_name)
             elif a.action == "install-service":
                 result = install_service(target, a.interval)
             else:

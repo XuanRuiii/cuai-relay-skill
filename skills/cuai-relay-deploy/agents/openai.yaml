@@ -1,4 +1,4 @@
 interface:
   display_name: "CUAI 中转站部署与同步"
-  short_description: "部署独立 CUAI 下游站点，自动创建号池 Key 并持续同步模型与价格"
-  default_prompt: "使用 $cuai-relay-deploy 部署我的 CUAI 下游站点，授权后配置全部可用号池并持续同步价格。"
+  short_description: "接入 CUAI backend192 下游站点，自动建 Key 并持续同步号池与采购价"
+  default_prompt: "使用 $cuai-relay-deploy 检查我的 backend192 下游站点，授权后接入可用号池并持续同步采购价。"

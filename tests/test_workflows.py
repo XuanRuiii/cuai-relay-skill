@@ -42,6 +42,20 @@ class PreparationTests(unittest.TestCase):
         return deploy.prepare(self.target, "owner@example.com", None, None,
                               self.release, self.archive, **kw)
 
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["deploy.py", *map(str, args), "--target", str(self.target)]
+        with patch.object(deploy.sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = deploy.main()
+        return result, out.getvalue(), err.getvalue()
+
+    def local_archive(self, files):
+        archive = self.base / "backend192 local.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+        return archive, deploy.digest(archive)
+
     def test_repeat_preserves_private_credentials(self):
         _, values = self.prepare()
         original = (self.target / ".env").read_bytes()
@@ -82,6 +96,89 @@ class PreparationTests(unittest.TestCase):
             deploy.prepare(self.target, "different@example.com", None, None,
                            self.release, self.archive)
         self.assertEqual(original, (self.target / ".env").read_bytes())
+
+    def test_custom_cli_prepare_repeat_deploy_and_status(self):
+        self.target = self.base / ("backend192 site " + "x" * 140)
+        archive, sha256 = self.local_archive({"backend192/compose.yaml": "services: {}\n"})
+        with patch.object(deploy, "download") as download, patch.object(deploy, "RELEASE", self.base / "missing.json"):
+            rc, out, err = self.cli("prepare", "--admin-email", "owner@example.com",
+                                    "--archive", archive, "--sha256", sha256.upper())
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["release_sha256"], sha256)
+            original = (self.target / ".env").read_bytes()
+            self.assertEqual((self.target / ".env").stat().st_mode & 0o777, 0o600)
+            marker = json.loads((self.target / deploy.MARKER).read_text())
+            self.assertLessEqual(len(marker["project_name"]), 44)
+            self.assertEqual(self.cli("prepare", "--archive", archive, "--sha256", sha256)[0], 0)
+            archive.unlink()
+            self.assertEqual(self.cli("prepare")[0], 0)
+            with patch.object(deploy, "docker_environment"), patch.object(deploy.subprocess, "run") as run:
+                with patch.object(deploy, "health", return_value="http://127.0.0.1:8080/health"):
+                    rc, out, err = self.cli("deploy")
+                    self.assertEqual(rc, 0, err)
+                    self.assertTrue(json.loads(out)["containers_started"])
+                    self.assertEqual(run.call_args_list[-1].args[0][-3:], ["up", "-d", "--build"])
+                    rc, out, err = self.cli("status")
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(json.loads(out)["release_sha256"], sha256)
+                    self.assertEqual(run.call_args.args[0][-1], "ps")
+            download.assert_not_called()
+            self.assertEqual(original, (self.target / ".env").read_bytes())
+
+    def test_custom_cli_requires_explicit_valid_digest(self):
+        archive, _ = self.local_archive({"backend192/compose.yaml": "services: {}\n"})
+        email = ["--admin-email", "owner@example.com"]
+        for args in (["--archive", archive], ["--archive", archive, "--sha256", "x"],
+                     ["--archive", archive, "--sha256", "0" * 64], ["--sha256", "a" * 64]):
+            with self.subTest(args=args):
+                rc, _, _ = self.cli("prepare", *email, *args)
+                self.assertEqual(rc, 1)
+                self.assertFalse(self.target.exists())
+
+    def test_old_cli_default_uses_the_immutable_release_descriptor(self):
+        reference = self.base / "release.json"
+        reference.write_text(json.dumps(self.release))
+        with patch.object(deploy, "RELEASE", reference), patch.object(deploy, "download", return_value=self.archive) as download:
+            rc, out, err = self.cli("prepare", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["release_sha256"], self.release["sha256"])
+        download.assert_called_once_with(self.release, self.target.parent.resolve())
+
+    def test_custom_cli_rejects_ambiguous_or_incomplete_archive(self):
+        for files in (
+            {"backend192/compose.yaml": "services: {}", "another/root.txt": "extra"},
+            {"backend192/README.md": "no compose file"},
+            {"backend192/compose.yaml": "services: {}", "backend192/../../escaped.txt": "bad"},
+        ):
+            with self.subTest(files=files):
+                archive, sha256 = self.local_archive(files)
+                rc, _, _ = self.cli("prepare", "--admin-email", "owner@example.com",
+                                    "--archive", archive, "--sha256", sha256)
+                self.assertEqual(rc, 1)
+                self.assertFalse(self.target.exists())
+                self.assertFalse((self.base / "escaped.txt").exists())
+
+    def test_explicit_archives_cannot_replace_or_bypass_existing_verification(self):
+        custom, sha256 = self.local_archive({"backend192/compose.yaml": "services: {}\n"})
+        self.prepare()
+        original = {p.name: p.read_bytes() for p in self.target.iterdir()}
+        with self.assertRaisesRegex(ValueError, "其他发行版本"):
+            deploy.prepare(self.target, None, None, None, self.release, custom, sha256)
+        self.archive.write_text("malformed")
+        with self.assertRaisesRegex(ValueError, "SHA-256 不匹配"):
+            self.prepare()
+        self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, original)
+
+        self.target = self.base / "new"
+        rc, out, err = self.cli("prepare", "--admin-email", "owner@example.com",
+                                "--archive", custom, "--sha256", sha256)
+        self.assertEqual(rc, 0, err)
+        original = {p.name: p.read_bytes() for p in self.target.iterdir()}
+        custom.write_text("malformed")
+        for args in (["--archive", custom, "--sha256", sha256], ["--archive", self.archive]):
+            with self.subTest(args=args):
+                self.assertEqual(self.cli("prepare", *args)[0], 1)
+                self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, original)
 
     def test_arm_engine_is_not_reported_supported(self):
         with patch.object(deploy.shutil, "which", return_value="/test/docker"):
