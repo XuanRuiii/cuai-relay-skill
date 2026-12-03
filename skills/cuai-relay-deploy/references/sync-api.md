@@ -1,65 +1,38 @@
-# CUAI Relay Sync API v1
+# 号池选择与实扣查询
 
-CUAI 主站和本站均须运行兼容的 backend192 同步 API。先执行 `sync.py preflight --target <dir>`，只有本站地址时用 `sync.py preflight --local-url <url>`。主站目录和本站授权路由的匿名探测均应返回 `401`。登录后以 `connect` 或 `once` 的结果验收。主站待配置时见 [CUAI 主站配置](cuai-main.md)。
+CUAI 主站提供 v2 同步接口。本站需要支持 v2 状态检查的 CUAI 专用 backend192。先在部署主机匿名探测两端，再以本站管理员身份验证本站运行版。
 
-## 首次注册与授权
-
-下游本人在 CUAI 注册或登录。本人完成邮箱、图形验证码及已启用的 MFA。首次使用本人通过正常登录流程获取的短期访问令牌，可在具有交互终端的 `connect` 私下输入，也可由本人直接在目标主机提供权限为 `0600` 的私有文件：
-
-```json
-{"access_token":"本人短期会话"}
+```sh
+python3 <skill-dir>/scripts/sync.py preflight --target /opt/cuai-relay
 ```
 
-原生 JWT 使用 `/api/v1/relay/authorizations`。CUAI 浏览器会话使用 `/api/user/relay/authorizations`，会话文件增加 `"kind":"browser"`，并向 CUAI 发送本站点要求的 Origin。会话只发往 CUAI 公开网关。
+## 本人授权并选号池
 
-交互输入默认使用浏览器会话，原生 JWT 输入增加 `--session-kind native`。`connect` 发现已有授权文件时直接复用。续期时通过账号会话撤销旧授权，再用同一站点名称运行 `authorize` 换取新凭据。当前首次接入使用正常登录后取得的短期会话。
-
-`POST .../authorizations` 接收：
+1. 本站管理员通过 `/native/admin/dashboard` 确认本站管理员协议。下游本人完成 CUAI 登录和验证码或 MFA。用本人正常登录取得的短期访问令牌，私下在终端输入或由本人放入部署主机权限为 `0600` 的私有文件。原生会话用 `{"access_token":"本人短期会话"}`，浏览器会话增加 `"kind":"browser"`。手工安装的站点指定稳定的 `--installation-name`。
+2. 运行 `sync.py authorize --target /opt/cuai-relay` 换取本站安装令牌。可指定 `--session-file`，终端输入原生令牌时使用 `--session-kind native`。之后的同步使用安装令牌，CUAI 侧不用给下游主站管理员资格。
+3. 运行 `sync.py catalog --target /opt/cuai-relay`。由站主把要接的公开号池写进安装目录的 `cuai-relay-pools.json`。每个 ID 为目录给出的 `svc_` 加 24 位十六进制字符。空列表表示全部不接入。示例中的 ID 仅用于说明格式。
 
 ```json
-{"name":"本站安装名称","manage_keys":true,"expires_in_days":365}
+{"enabled":["svc_a1b2c3d4e5f6a1b2c3d4e5f6"]}
 ```
 
-返回一次性可见的 `data.token` 和到期时间。服务端保存 SHA-256，目标站点的 `.cuai-sync-authorization.json` 权限为 `0600`。`manage_keys:true` 授权为本安装创建或复用号池模型 Key。
+4. 运行 `sync.py once --target /opt/cuai-relay`。Skill 只请求选中并仍有权限的号池 Key。在本站后台给新池配置本地价卡并启用，查看调整后的可售模型名单。修改选择文件后可立即运行 `once`，已取消的托管连接会停用。本地分组与售价记录保留。`connect` 可合并首次授权和同步。
 
-`GET .../authorizations` 列出本人的安装授权，`DELETE .../authorizations/{id}` 撤销。撤销立即阻止该授权继续读取目录、价卡和管理 Key；已经产生的模型 Key 仍可在 CUAI Key 页面单独管理。
+`install-service` 默认间隔 60 秒，使用已有系统任务时可直接运行 `watch`。撤销安装授权会中止后续读取与建 Key，已签发的模型 Key 可在 CUAI 单独撤销。取消本站选中只改变本站连接，主站已签发的 Key 可在 CUAI 单独管理。
 
-## 长期同步接口
+## 自主定价和查账
 
-下列请求使用 `Authorization: Bearer cuai_sync_...`，不接受普通模型 Key 或匿名会话：
+CUAI v2 目录只发获授权的公开标识、名称、协议、模型可用性和版本。目录不含主站价卡、档位单价、返点、倍率或计价表达式。本站配置自己的单位价、展示倍率和销售系数，Skill 不从 CUAI 写入或覆盖售价。新模型只有配置了本站所需的售价后才纳入本站可售模型范围。
 
-| 方法与路径 | 数据与作用 |
+`sync.py usage --target /opt/cuai-relay --pool-id svc_...` 读取本安装已获发 Key 的逐笔实际消费，可选 `--request-id` 和 `--page`。账单记录包含 CUAI 请求 ID、时间和 `actual_cost`，金额为 USD。可用这些实扣做下游经营核算。实际成本会随用量变化，历史消费总额不能直接替代本站面向客户的单位售价。
+
+## 主站接口
+
+| 接口 | 请求与返回 |
 |---|---|
-| `GET /api/v1/relay/catalog` | 本人获授权、可见号池，模型及 USD 单位价、缓存价、阶梯、服务档位和时间规则 |
-| `POST /api/v1/relay/keys/reconcile` | 仅在 `manage_keys:true` 时创建/复用本安装的号池 Key，不扩大账号权限 |
-| `GET /api/v1/relay/usage?key_id=...&request_id=...` | 仅本安装生成的本人 Key 的逐笔 `request_id`、用量、`actual_cost` |
+| `/api/v1/relay/authorizations` 或 `/api/user/relay/authorizations` | 本人登录签发、查询或撤销安装授权。新令牌仅签发时返回，部署主机私有保存。 |
+| `GET /api/v2/relay/catalog` | 返回版本、账号归属和公开号池元数据。 |
+| `POST /api/v2/relay/keys/reconcile` | 请求 `{"group_ids":["svc_..."]}`，按本安装和所选公开 ID 创建或复用 Key。 |
+| `GET /api/v2/relay/usage?group_id=svc_...` | 只返回本安装该 Key 的实扣，可额外用 `request_id` 筛选。 |
 
-目录响应包括 `schema_version:1`、`complete:true`、`revision`、`user_id`、`currency:"USD"`、`generated_at`、`effective_at` 和 `groups`。
-
-号池来自本账号可绑定且在 CUAI 目录配置了可见范围的服务组。目录 `groups[].id` 和 Key 响应 `keys[].group_id` 使用相同的公开号池 ID，兼容两个字段都使用旧版数字 ID 的后端。快照保留可选的 `pool_type` 和 `pool_types`。目录仅发布有价卡且可供该账号调用的模型。自动建 Key 支持 OpenAI、Anthropic 和 Gemini 协议。收到 `deleted` 状态时，脚本停用该 Key 对应的号池，其余有效号池继续同步。
-
-`pricing` 是 CUAI 对该下游账号的应付单位价，已经包含该账号常设费率。每 Token 单位为 USD/Token，固定价格为 USD/对应计费单位。技能按明确字段构造下游价卡，保留适用的服务档位、推理强度、时间段和缓存规则。旧版主站目录可能带原始对客结算表达式 `settlement_rules`，该字段不会写入本站价卡。
-
-`effective_at` 是这次确认当前价卡的时刻，`source_updated_at` 是源分组更新时间。历史逐笔结算以 `actual_cost` 为准。
-
-## 本站写入与售价
-
-脚本用本站管理员身份调用本站原生管理 API，并通过新增 `PUT /api/v1/relay/groups/{id}/pricing` 更新引用价卡。这个写入接口不接受 CUAI 同步凭据。
-
-同一采购账号/号池映射到同一个本站分组和连接。新连接默认为一并发，用户可在本站调整；同步不擅自提高采购额度或并发。
-
-- 本站首次导入沿用源号池分类，已有本站分类继续使用。
-- 源号池撤销、模型全部下架或托管 Key 失效时，同步停用本站号池和连接。恢复可用后，仅恢复同步停用的对象。
-- 采购价是 CUAI 对此下游的结算费率。
-- 本站参考价是采购价 × 本站展示倍率 D。
-- 本站实际售卖价再乘本站销售系数 S。
-- 图片/视频等独立销售费率沿用本站已有设置。
-- 只更新当前引用价卡，不改本站客户余额和历史账单。
-
-首次同步成功后，可执行 `install-service` 安装默认 60 秒轮询的 systemd 服务。时段费率按当前规则物化，CUAI 调价到本站应用之间有轮询延迟。网络或目录错误保留最后一次有效配置。金额以实际请求与采购账单核验。
-
-## `/api/log/token`
-
-现有代码已把此路径注册到模型 Key 的计费查询入口。使用本人模型 Key 能查询该 Key 自己的记录，字段包括 `request_id`、输入/输出/缓存 Token、`created_at`、`actual_cost`，金额为 USD。不提供其他 Key 或整个账号的资料。
-
-线上是否可用应以实际带本人 Key 的响应为准；未登录请求返回 401 只能证明鉴权入口存在，不能证明本人账单查询已经验收。
+后三个接口使用 `Authorization: Bearer <安装令牌>`。普通模型 Key 只用于对应的 CUAI 模型调用能力。本站管理使用本站管理员凭据。

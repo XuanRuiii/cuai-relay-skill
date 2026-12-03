@@ -12,30 +12,19 @@ import sync
 
 
 MODEL_KEY = "sk-" + "a" * 64
-SECOND_MODEL_KEY = "sk-" + "b" * 64
+SECOND_KEY = "sk-" + "b" * 64
 SYNC_TOKEN = "cuai_sync_" + "c" * 64
-PUBLIC_ID = "svc_" + "a" * 24
+POOL = "svc_" + "a" * 24
+SECOND = "svc_" + "b" * 24
 PRIVATE_FIXTURE_URL = "https://vendor.example.invalid"
 
 
-def fixture():
-    return {
-        "schema_version": 1, "complete": True, "user_id": 42, "currency": "USD",
-        "revision": "rev-1", "generated_at": "2026-12-03T00:00:00.123456789Z",
-        "groups": [{
-            "id": 7, "name": "Visible pool", "platform": "openai",
-            "peak_enabled": False, "peak_timezone": "Asia/Shanghai",
-            "peak_start": "", "peak_end": "", "peak_multiplier": 1,
-            "long_context_pricing_enabled": True, "allow_image_generation": False, "image_count_billing": False,
-            "models": [{
-                "name": "model-a", "pricing": {
-                    "platform": "openai", "models": ["model-a"], "billing_mode": "token",
-                    "input_price": 2e-6, "output_price": 8e-6, "cache_read_price": .2e-6,
-                    "cache_write_price": 3e-6, "intervals": [],
-                },
-            }],
-        }],
-    }
+def public_pool(gid=POOL, models=("model-a",)):
+    return {"id": gid, "name": "Visible pool", "platform": "openai", "models": [{"name": name} for name in models]}
+
+
+def model_key(gid=POOL, value=MODEL_KEY):
+    return {"group_id": gid, "key": value, "status": "active", "expires_at": None}
 
 
 class LocalAPI:
@@ -48,21 +37,26 @@ class LocalAPI:
         return copy.deepcopy(self.groups if path.endswith("groups") else self.accounts)
 
     def call(self, method, path, payload=None, idem=None):
+        is_group = "/groups" in path
+        objects = self.groups if is_group else self.accounts
+        if method == "GET":
+            record_id = int(path.rsplit("/", 1)[1])
+            return copy.deepcopy(next(o for o in objects if o["id"] == record_id))
         self.writes.append((method, path, copy.deepcopy(payload)))
-        objects = self.groups if "/groups" in path else self.accounts
         if method == "POST":
             item = copy.deepcopy(payload)
             item.update(id=len(objects) + 1, status="active")
+            if not is_group:
+                group = next(group for group in self.groups if group["id"] == item["group_ids"][0])
+                assert group["model_allowlist"]["enabled"]
+                assert group.get("model_pricing"), "connected before local price configuration"
             objects.append(item)
+            if not is_group:
+                return {k: copy.deepcopy(v) for k, v in item.items() if k != "group_ids"}
             return copy.deepcopy(item)
-        if method == "PUT" and path.endswith("/pricing"):
-            key = int(path.split("/")[-2])
-            item = next(o for o in self.groups if o["id"] == key)
-            item["model_pricing"] = copy.deepcopy(payload["prices"])
-            return {"group_id": key}
         if method == "PUT":
-            key = int(path.rsplit("/", 1)[1])
-            item = next(o for o in objects if o["id"] == key)
+            record_id = int(path.rsplit("/", 1)[1])
+            item = next(o for o in objects if o["id"] == record_id)
             item.update(copy.deepcopy(payload))
             return copy.deepcopy(item)
         raise AssertionError((method, path))
@@ -71,21 +65,33 @@ class LocalAPI:
 class SyncTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.target = Path(self.tmp.name)
-        self.snapshot = fixture()
-        self.keys = {"user_id": 42, "keys": [{"group_id": 7, "key_id": 8, "key": MODEL_KEY,
-                                             "status": "active", "expires_at": None}]}
+        self.snapshot = {"schema_version": 2, "complete": True, "user_id": 42,
+                         "revision": "rev-1", "groups": [public_pool()]}
+        self.keys = {"user_id": 42, "keys": [model_key()]}
         self.local = LocalAPI()
         self.at = dt.datetime(2026, 12, 3, 3, tzinfo=dt.timezone.utc)
+        self.select(POOL)
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def select(self, *ids):
+        (self.target / sync.SELECTION).write_text(json.dumps({"enabled": list(ids)}))
+
+    def authorize_fixture(self):
+        (self.target / sync.AUTHORIZATION).write_text(json.dumps({"token": SYNC_TOKEN}))
 
     def run_sync(self):
-        state, cards = sync.prepare_snapshot(self.target, self.snapshot, self.at)
-        return sync.import_snapshot(self.target, self.snapshot, self.keys, self.local, self.at, state, cards)
+        state, selected, sources = sync.prepare_snapshot(self.target, self.snapshot)
+        keys = sync.active_keys(self.keys, state["user_id"], sources, self.at) if sources else {}
+        return sync.import_snapshot(self.target, self.snapshot, self.local, self.at, state, selected, sources, keys)
 
-    def test_connect_preflight_checks_both_sides_without_a_token(self):
+    def activate_locally(self):
+        group = self.local.groups[0]
+        group.update(status="active", rate_multiplier=1.8, basis_ratio=1.2, daily_limit_usd=9,
+                     model_pricing=[{"models": ["model-a"], "input_price": .00003, "output_price": .00005}])
+        return group
+
+    def test_v2_preflight_checks_both_sides_without_a_token(self):
         upstream, downstream = Mock(), Mock()
         upstream.status.return_value = downstream.status.return_value = 401
         with patch.object(sync, "Client", side_effect=[upstream, downstream]) as client, \
@@ -95,22 +101,42 @@ class SyncTests(unittest.TestCase):
             })
         self.assertEqual([args.args for args in client.call_args_list],
                          [(sync.BASE,), ("http://127.0.0.1:8080",)])
-        upstream.status.assert_called_once_with("/api/v1/relay/catalog")
-        downstream.status.assert_called_once_with("/api/v1/relay/authorizations")
+        upstream.status.assert_called_once_with("/api/v2/relay/catalog")
+        downstream.status.assert_called_once_with("/api/v2/relay/status")
 
-    def test_connect_checks_upstream_before_opening_session_or_writing(self):
-        upstream, downstream = Mock(), Mock()
-        upstream.status.return_value = 404
-        downstream.status.side_effect = ConnectionRefusedError("fixture link down")
-        with patch.object(sync, "Client", side_effect=[upstream, downstream]), \
-                patch.object(sync, "local_url", return_value="http://127.0.0.1:8080"), \
+    def test_connect_checks_enforced_profile_before_authorizing(self):
+        local = Mock()
+        local.call.return_value = {"cuai_only": False}
+        with patch.object(sync, "preflight"), patch.object(sync, "local_client", return_value=local), \
                 patch.object(sync, "authorize") as authorize, patch.object(sync, "synchronize") as synchronize:
-            with self.assertRaisesRegex(RuntimeError, "CUAI 主站.*404"):
-                sync.connect(self.target, self.target / "absent.json", 365)
+            with self.assertRaisesRegex(ValueError, "强制只连接 CUAI"):
+                sync.connect(self.target, None, 365)
         authorize.assert_not_called()
         synchronize.assert_not_called()
-        downstream.status.assert_called_once_with("/api/v1/relay/authorizations")
-        self.assertEqual(list(self.target.iterdir()), [])
+        local.call.assert_called_once_with("GET", "/api/v2/relay/status")
+        self.assertFalse((self.target / sync.AUTHORIZATION).exists())
+
+    def test_connect_reuses_saved_authorization(self):
+        self.authorize_fixture()
+        local = Mock()
+        local.call.return_value = {"cuai_only": True}
+        with patch.object(sync, "preflight"), patch.object(sync, "local_client", return_value=local), \
+                patch.object(sync, "authorize") as authorize, \
+                patch.object(sync, "synchronize", return_value={"updated_groups": 0}) as synchronize:
+            self.assertEqual(sync.connect(self.target, None, 365), {"updated_groups": 0})
+        authorize.assert_not_called()
+        synchronize.assert_called_once_with(self.target, local)
+
+    def test_v1_response_is_rejected_before_reconciling_or_writing(self):
+        self.authorize_fixture()
+        remote = Mock()
+        remote.call.return_value = {**self.snapshot, "schema_version": 1, "currency": "USD"}
+        with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client") as local:
+            with self.assertRaisesRegex(ValueError, "v2 公开目录"):
+                sync.synchronize(self.target)
+        remote.call.assert_called_once_with("GET", "/api/v2/relay/catalog")
+        local.assert_not_called()
+        self.assertFalse((self.target / sync.STATE).exists())
 
     def test_manually_installed_site_needs_no_database_secrets(self):
         self.target.joinpath(".env").write_text("ADMIN_EMAIL=admin@example.invalid\nADMIN_PASSWORD=fixture\n")
@@ -119,14 +145,6 @@ class SyncTests(unittest.TestCase):
             client.return_value.call.side_effect = [{"access_token": "fixture"}, {"required": False}]
             self.assertIs(sync.local_client(self.target), client.return_value)
             client.assert_called_once_with("http://127.0.0.1:8080")
-
-    def test_connect_reuses_saved_authorization(self):
-        (self.target / ".cuai-sync-authorization.json").write_text(json.dumps({"token": SYNC_TOKEN}))
-        with patch.object(sync, "preflight"), patch.object(sync, "authorize") as authorize, \
-                patch.object(sync, "synchronize", return_value={"updated_groups": 0}) as synchronize:
-            self.assertEqual(sync.connect(self.target, None, 365), {"updated_groups": 0})
-        authorize.assert_not_called()
-        synchronize.assert_called_once_with(self.target)
 
     def test_authorize_accepts_private_browser_session_for_existing_site(self):
         private = self.target / "session.json"
@@ -142,7 +160,7 @@ class SyncTests(unittest.TestCase):
             "name": "fixture-site", "manage_keys": True, "expires_in_days": 365,
         })
         self.assertNotIn("token", result)
-        saved = self.target / ".cuai-sync-authorization.json"
+        saved = self.target / sync.AUTHORIZATION
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(saved.read_text()), {
             "id": 3, "token": SYNC_TOKEN, "expires_at": "2027-12-03T00:00:00Z",
@@ -166,244 +184,175 @@ class SyncTests(unittest.TestCase):
         client.assert_not_called()
 
     def test_background_requires_first_successful_sync(self):
-        (self.target / ".cuai-sync-authorization.json").write_text('{"token":"fixture"}')
+        self.authorize_fixture()
         with patch.object(sync.os, "geteuid", return_value=0), patch.object(sync.shutil, "which", return_value="systemctl"):
             with self.assertRaisesRegex(RuntimeError, "connect 或 once"):
                 sync.install_service(self.target, 60)
         self.assertFalse((self.target / ".cuai-sync-runtime").exists())
 
-    def test_local_admin_acknowledgement_required_before_key_creation(self):
-        (self.target / ".cuai-sync-authorization.json").write_text(json.dumps({"token": SYNC_TOKEN}))
-        with patch.object(sync, "Client") as client_cls, patch.object(sync, "read_env") as read_env:
-            read_env.return_value = {"ADMIN_EMAIL": "admin@example.invalid", "ADMIN_PASSWORD": "fixture",
-                                     "BIND_HOST": "127.0.0.1", "PORT": "8080"}
-            remote, local = Mock(), Mock()
-            client_cls.side_effect = [remote, local]
-            remote.call.return_value = self.snapshot
-            local.url = "http://127.0.0.1:8080"
-            local.call.side_effect = [{"access_token": "fixture"}, {"required": True}]
+    def test_fresh_site_defaults_to_no_pool_and_never_reconciles(self):
+        self.authorize_fixture()
+        (self.target / sync.SELECTION).unlink()
+        remote = Mock()
+        remote.call.return_value = self.snapshot
+        with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client", return_value=self.local):
+            result = sync.synchronize(self.target)
+        remote.call.assert_called_once_with("GET", "/api/v2/relay/catalog")
+        self.assertEqual(result["selected_groups"], [])
+        self.assertEqual(self.local.writes, [])
 
-            with self.assertRaisesRegex(RuntimeError, r"/native/admin/dashboard"):
-                sync.synchronize(self.target)
-
-            remote.call.assert_called_once_with("GET", "/api/v1/relay/catalog")
-            local.call.assert_called_with("GET", "/api/v1/admin/compliance")
-
-    def test_initial_import_then_price_change_preserves_sales(self):
-        self.run_sync()
-        self.local.groups[0]["rate_multiplier"] = 1.7
-        self.local.groups[0]["image_rate_independent"] = True
-        self.local.groups[0]["image_rate_multiplier"] = 2.3
-        self.local.accounts[0]["extra"]["operator_note"] = "preserve"
-        self.snapshot["revision"] = "rev-2"
-        self.snapshot["groups"][0]["models"][0]["pricing"]["input_price"] = 3e-6
-        self.run_sync()
+    def test_only_selected_group_is_requested_and_prepared(self):
+        self.authorize_fixture()
+        self.snapshot["groups"].append(public_pool(SECOND))
+        remote = Mock()
+        remote.call.side_effect = [self.snapshot, self.keys]
+        with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client", return_value=self.local):
+            result = sync.synchronize(self.target)
+        remote.call.assert_called_with("POST", "/api/v2/relay/keys/reconcile", {"group_ids": [POOL]})
+        self.assertEqual(result["waiting_for_local_activation"], [POOL])
         self.assertEqual(len(self.local.groups), 1)
-        self.assertEqual(len(self.local.accounts), 1)
-        self.assertEqual(self.local.groups[0]["rate_multiplier"], 1.7)
-        self.assertEqual(self.local.groups[0]["image_rate_multiplier"], 2.3)
-        self.assertEqual(self.local.groups[0]["model_pricing"][0]["input_price"], 3e-6)
-        self.assertEqual(self.local.accounts[0]["extra"]["operator_note"], "preserve")
+        self.assertEqual(self.local.groups[0]["status"], "inactive")
+        self.assertEqual(self.local.accounts, [])
 
-    def test_pool_category_changes_are_forwarded_with_pricing(self):
+    def test_price_and_activation_are_local_and_new_models_need_a_local_price(self):
+        run = self.run_sync()
+        self.assertEqual(run["waiting_for_local_activation"], [POOL])
+        self.assertEqual(self.local.groups[0]["status"], "inactive")
+        self.assertEqual(self.local.accounts, [])
+        group = self.activate_locally()
+        own_prices = copy.deepcopy(group["model_pricing"])
+        self.snapshot["groups"][0] = public_pool(models=("model-a", "model-b"))
         self.run_sync()
-        pricing_writes = [payload for _, path, payload in self.local.writes if path.endswith("/pricing")]
-        self.assertEqual((pricing_writes[-1]["pool_type"], pricing_writes[-1]["pool_types"]), ("", []))
-
-        source = self.snapshot["groups"][0]
-        source.update(pool_type="stable", pool_types=["stable", "discount"])
+        self.assertEqual(group["model_allowlist"], {"enabled": True, "models": ["model-a"]})
+        self.assertEqual(group["model_pricing"], own_prices)
+        self.assertEqual((group["rate_multiplier"], group["basis_ratio"], group["daily_limit_usd"]), (1.8, 1.2, 9))
+        self.assertEqual(self.local.accounts[0]["credentials"], {"base_url": sync.BASE, "api_key": MODEL_KEY})
+        self.assertEqual(self.local.accounts[0]["extra"]["cuai_models"], ["model-a"])
+        self.assertNotIn("model_pricing", json.dumps(self.local.writes))
+        self.assertNotIn("/pricing", json.dumps(self.local.writes))
         self.local.writes.clear()
-        self.run_sync()
-        pricing_writes = [payload for _, path, payload in self.local.writes if path.endswith("/pricing")]
-        self.assertEqual(len(pricing_writes), 1)
-        self.assertEqual((pricing_writes[0]["pool_type"], pricing_writes[0]["pool_types"]),
-                         ("stable", ["stable", "discount"]))
+        self.assertEqual(self.run_sync()["updated_groups"], 0)
+        self.assertEqual(self.local.writes, [])
 
-    def test_removed_then_restored_pool_retains_key_and_sales(self):
+    def test_deselection_disables_managed_pool_and_preserves_price_for_reselection(self):
         self.run_sync()
-        group = self.local.groups[0]
+        group = self.activate_locally()
+        self.run_sync()
         account = self.local.accounts[0]
-        original_ids = group["id"], account["id"]
-        group.update(rate_multiplier=1.7, basis_ratio=2, image_rate_multiplier=2.3)
-        original = copy.deepcopy(self.snapshot["groups"])
-        self.snapshot["groups"] = []
+        self.select()
+        self.run_sync()
+        self.assertEqual((group["status"], account["status"]), ("inactive", "inactive"))
+        self.assertEqual(group["model_pricing"][0]["input_price"], .00003)
+        self.select(POOL)
+        self.run_sync()
+        self.assertEqual((group["status"], account["status"]), ("active", "active"))
+        self.assertEqual((group["rate_multiplier"], group["basis_ratio"], group["daily_limit_usd"]), (1.8, 1.2, 9))
+        self.assertEqual(len(self.local.accounts), 1)
+
+    def test_manual_disable_is_not_restored(self):
+        self.run_sync()
+        group = self.activate_locally()
+        self.run_sync()
+        account = self.local.accounts[0]
+        group["status"] = account["status"] = "inactive"
+        self.select()
+        self.run_sync()
+        self.select(POOL)
+        self.run_sync()
+        self.assertEqual((group["status"], account["status"]), ("inactive", "inactive"))
+
+    def test_removed_eligible_model_stops_group_and_preserves_prices(self):
+        self.run_sync()
+        group = self.activate_locally()
+        self.run_sync()
+        self.snapshot["groups"][0] = public_pool(models=("model-b",))
         self.run_sync()
         self.assertEqual(group["status"], "inactive")
-        self.assertEqual(account["status"], "inactive")
-        self.assertEqual(group["model_pricing"][0]["input_price"], 2e-6)
-        self.local.writes.clear()
-        self.run_sync()
-        self.assertEqual(self.local.writes, [])
-        self.snapshot["groups"] = original
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+        self.assertEqual(group["model_pricing"][0]["models"], ["model-a"])
+        self.snapshot["groups"][0] = public_pool()
         self.run_sync()
         self.assertEqual(group["status"], "active")
-        self.assertEqual(account["status"], "active")
-        self.assertEqual((group["id"], account["id"]), original_ids)
-        self.assertEqual(account["credentials"]["api_key"], MODEL_KEY)
-        self.assertEqual((group["rate_multiplier"], group["basis_ratio"], group["image_rate_multiplier"]),
-                         (1.7, 2, 2.3))
-        self.assertEqual(len(self.local.groups), 1)
-        self.assertEqual(len(self.local.accounts), 1)
 
-    def test_restore_preserves_manually_inactive_group_and_account(self):
+    def test_incomplete_snapshot_and_removed_selection_file_preserve_active_pool(self):
         self.run_sync()
-        self.local.groups[0]["status"] = "inactive"
-        self.local.accounts[0]["status"] = "inactive"
-        original = self.snapshot["groups"]
-        self.snapshot["groups"] = []
-        self.run_sync()
-        self.snapshot["groups"] = original
-        self.run_sync()
-        self.assertEqual(self.local.groups[0]["status"], "inactive")
-        self.assertEqual(self.local.accounts[0]["status"], "inactive")
-
-    def test_incomplete_snapshot_cannot_disable_pools(self):
+        group = self.activate_locally()
         self.run_sync()
         self.local.writes.clear()
         self.snapshot["complete"] = False
         with self.assertRaises(ValueError):
             self.run_sync()
+        self.snapshot["complete"] = True
+        (self.target / sync.SELECTION).unlink()
+        with self.assertRaisesRegex(ValueError, "使用空列表"):
+            self.run_sync()
         self.assertEqual(self.local.writes, [])
-        self.assertEqual(self.local.groups[0]["status"], "active")
-        self.assertEqual(self.local.accounts[0]["status"], "active")
+        self.assertEqual(group["status"], "active")
 
-    def test_model_delisting_replaces_allowlist(self):
+    def test_deleted_or_expired_key_stops_selected_pool(self):
         self.run_sync()
-        self.snapshot["groups"][0]["models"] = []
+        group = self.activate_locally()
         self.run_sync()
-        self.assertEqual(self.local.groups[0]["status"], "inactive")
-        self.assertEqual(self.local.accounts[0]["status"], "inactive")
-        self.assertEqual(self.local.groups[0]["model_pricing"], [])
-        self.local.writes.clear()
+        self.keys["keys"][0]["expires_at"] = "2025-01-01T00:00:00.123456789Z"
         self.run_sync()
-        self.assertEqual(self.local.writes, [])
+        self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("inactive", "inactive"))
 
-    def test_deleted_key_hides_its_pool_without_blocking_other_price_updates(self):
-        second = copy.deepcopy(self.snapshot["groups"][0])
-        second.update(id=8, name="Second pool")
-        self.snapshot["groups"].append(second)
-        self.keys["keys"].append({"group_id": 8, "key_id": 9, "key": SECOND_MODEL_KEY,
-                                  "status": "active", "expires_at": None})
-        self.run_sync()
-        self.keys["keys"][0] = {"group_id": 7, "key_id": 8, "status": "deleted", "expires_at": None}
-        second["models"][0]["pricing"]["input_price"] = 3e-6
-        self.run_sync()
-        self.assertEqual(self.local.groups[0]["status"], "inactive")
-        self.assertEqual(self.local.accounts[0]["status"], "inactive")
-        self.assertEqual(self.local.groups[1]["status"], "active")
-        self.assertEqual(self.local.accounts[1]["status"], "active")
-        self.assertEqual(self.local.groups[1]["model_pricing"][0]["input_price"], 3e-6)
-
-    def test_missing_reconciled_key_does_not_partially_write(self):
-        self.keys["keys"] = []
-        with self.assertRaises(ValueError):
+    def test_unselected_key_and_other_account_are_rejected_before_writes(self):
+        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
+        with self.assertRaisesRegex(ValueError, "未经本站选择"):
+            self.run_sync()
+        self.keys = {"user_id": 77, "keys": [model_key()]}
+        with self.assertRaisesRegex(ValueError, "账号"):
             self.run_sync()
         self.assertEqual(self.local.writes, [])
 
-    def test_second_invalid_model_key_does_not_partially_write(self):
-        second = copy.deepcopy(self.snapshot["groups"][0])
-        second.update(id=8, name="Second pool")
-        self.snapshot["groups"].append(second)
-        self.keys["keys"].append({"group_id": 8, "key": PRIVATE_FIXTURE_URL,
-                                  "status": "active", "expires_at": None})
-        with self.assertRaisesRegex(ValueError, "托管模型 Key") as error:
+    def test_price_or_supplier_fields_in_public_catalog_fail_closed(self):
+        model = self.snapshot["groups"][0]["models"][0]
+        model["pricing"] = {"supplier_url": PRIVATE_FIXTURE_URL}
+        with self.assertRaises(ValueError) as error:
             self.run_sync()
         self.assertNotIn(PRIVATE_FIXTURE_URL, str(error.exception))
-        self.assertEqual(self.local.writes, [])
-
-    def test_public_id_reuses_same_group_on_repeated_sync(self):
-        self.snapshot["groups"][0]["id"] = PUBLIC_ID
-        self.keys["keys"][0]["group_id"] = PUBLIC_ID
-        self.run_sync()
-        saved = json.loads((self.target / ".cuai-sync-state.json").read_text())
-        self.assertEqual(list(saved["groups"]), [PUBLIC_ID])
-        self.local.writes.clear()
-        self.assertEqual(self.run_sync()["updated_groups"], 0)
-        self.assertEqual(self.local.writes, [])
-
-    def test_changed_id_format_keeps_existing_group_and_sales(self):
-        self.run_sync()
-        self.local.groups[0]["rate_multiplier"] = 1.7
-        self.local.writes.clear()
-        self.snapshot["groups"][0]["id"] = PUBLIC_ID
-        self.keys["keys"][0]["group_id"] = PUBLIC_ID
-        with self.assertRaisesRegex(ValueError, "迁移原有映射"):
+        del model["pricing"]
+        model["name"] = "vendor.example.invalid"
+        with self.assertRaises(ValueError) as error:
             self.run_sync()
+        self.assertNotIn("vendor.example.invalid", str(error.exception))
         self.assertEqual(self.local.writes, [])
-        self.assertEqual(self.local.groups[0]["rate_multiplier"], 1.7)
-        self.assertEqual(self.local.groups[0]["status"], "active")
 
-    def test_projects_only_needed_catalog_fields_at_every_level(self):
-        model = self.snapshot["groups"][0]["models"][0]
-        model["settlement_rules"] = {"supplier_url": PRIVATE_FIXTURE_URL}
-        model["pricing"].update(
-            id=901, channel_id=902, cuai_token_pricing={"supplier_url": PRIVATE_FIXTURE_URL},
-            created_at="2026-12-01T00:00:00Z", use_custom_intervals=True,
-            intervals=[{"min_tokens": 0, "max_tokens": None, "tier_label": "",
-                        "input_multiplier": 1.5, "pricing_id": 903, "supplier_url": PRIVATE_FIXTURE_URL}],
-        )
-        self.snapshot["groups"][0]["supplier_key"] = SECOND_MODEL_KEY
-        self.keys["keys"][0].update(provider_key=SECOND_MODEL_KEY, provider_url=PRIVATE_FIXTURE_URL)
-        result = self.run_sync()
-        saved = (self.target / ".cuai-sync-state.json").read_text()
-        writes = json.dumps(self.local.writes)
-        for private in (PRIVATE_FIXTURE_URL, SECOND_MODEL_KEY, "settlement_rules",
-                        "cuai_token_pricing", "channel_id", "pricing_id", "created_at"):
-            self.assertNotIn(private, writes + saved + json.dumps(result))
-        self.assertEqual(self.local.accounts[0]["credentials"], {"base_url": sync.BASE, "api_key": MODEL_KEY})
-        price = self.local.groups[0]["model_pricing"][0]
-        self.assertEqual(price["intervals"], [{"min_tokens": 0, "max_tokens": None, "tier_label": "",
-                                               "input_multiplier": 1.5}])
-        self.assertTrue(price["use_custom_intervals"])
-
-    def test_other_user_rejected_without_mutation(self):
-        self.keys["user_id"] = 9
-        with self.assertRaises(ValueError):
+    def test_numeric_legacy_state_stops_before_reassignment(self):
+        (self.target / sync.STATE).write_text(json.dumps({"user_id": 42, "groups": {"7": {}}}))
+        with self.assertRaisesRegex(ValueError, "旧号池使用数字 ID"):
             self.run_sync()
         self.assertEqual(self.local.writes, [])
 
-    def test_cache_ladder_and_time_schedule(self):
-        group = self.snapshot["groups"][0]
-        group.update(peak_enabled=True, peak_start="09:00", peak_end="12:00", peak_multiplier=2)
-        group["models"][0]["pricing"]["time_pricing"] = {
-            "timezone": "Asia/Shanghai", "periods": [{"start_time": "10:00", "end_time": "12:00", "multiplier": .5}]}
-        card = sync.materialize(group, self.at)[0]
-        self.assertEqual(card["input_price"], 2e-6)
-        self.assertEqual(card["cache_write_price"], 3e-6)
-        later = self.at.replace(hour=5)
-        self.assertEqual(sync.materialize(group, later)[0]["input_price"], 2e-6)
-        peak_only = self.at.replace(hour=1, minute=30)
-        self.assertEqual(sync.materialize(group, peak_only)[0]["input_price"], 4e-6)
-
-    def test_model_card_identity_mismatch_is_rejected(self):
-        self.snapshot["groups"][0]["models"][0]["pricing"]["models"] = ["different-model"]
-        with self.assertRaises(ValueError):
-            self.run_sync()
-        self.assertEqual(self.local.writes, [])
-
-    def test_native_json_null_intervals_are_supported(self):
-        self.snapshot["groups"][0]["models"][0]["pricing"]["intervals"] = None
-        result = self.run_sync()
-        self.assertEqual(result["updated_groups"], 1)
-        self.assertEqual(self.local.groups[0]["model_pricing"][0]["input_price"], 2e-6)
-
-    def test_empty_time_periods_leave_prices_unchanged(self):
-        group = self.snapshot["groups"][0]
-        group["models"][0]["pricing"]["time_pricing"] = {"timezone": "", "periods": None}
-        self.assertEqual(sync.materialize(group, self.at)[0]["input_price"], 2e-6)
-
-    def test_expired_key_is_not_reactivated(self):
+    def test_public_legacy_state_discards_obsolete_cost_metadata_and_preserves_local_cards(self):
         self.run_sync()
-        self.keys["keys"][0]["expires_at"] = "2025-01-01T00:00:00Z"
+        group = self.activate_locally()
         self.run_sync()
-        self.assertEqual(self.local.groups[0]["status"], "inactive")
-        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+        extra = self.local.accounts[0]["extra"]
+        extra.update(cuai_upstream_cost_pricing=["old"], cuai_upstream_cost_metadata={"old": 1}, operator_note="keep")
+        self.run_sync()
+        self.assertEqual(self.local.accounts[0]["extra"]["operator_note"], "keep")
+        self.assertNotIn("cuai_upstream_cost_pricing", self.local.accounts[0]["extra"])
+        self.assertNotIn("cuai_upstream_cost_metadata", self.local.accounts[0]["extra"])
+        self.assertEqual(group["model_pricing"][0]["input_price"], .00003)
+        state = self.target / sync.STATE
+        self.assertNotIn(MODEL_KEY, state.read_text())
+        self.assertEqual(state.stat().st_mode & 0o777, 0o600)
 
-    def test_private_state_never_contains_model_key(self):
-        self.run_sync()
-        path = self.target / ".cuai-sync-state.json"
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn(MODEL_KEY, path.read_text())
+    def test_usage_maps_only_real_charges_with_no_supplier_or_price_fields(self):
+        self.authorize_fixture()
+        remote = Mock()
+        record = {"request_id": "client:req_17", "created_at": "2026-12-03T17:30:00Z", "actual_cost": .002}
+        withheld = {"request_id": "", "created_at": "2026-12-03T17:31:00Z", "actual_cost": .003}
+        remote.call.return_value = {"currency": "USD", "data": [
+            {**record, "source_url": PRIVATE_FIXTURE_URL, "unit_prices": {"input_price": .003}},
+            withheld,
+        ], "page": 2, "total": 26}
+        with patch.object(sync, "Client", return_value=remote):
+            self.assertEqual(sync.usage(self.target, POOL, "client:req_17", 2),
+                             {"currency": "USD", "data": [record, withheld], "page": 2, "total": 26})
+        remote.call.assert_called_once_with("GET", f"{sync.USAGE_ROUTE}?group_id={POOL}&page=2&request_id=client%3Areq_17")
 
 
 if __name__ == "__main__":

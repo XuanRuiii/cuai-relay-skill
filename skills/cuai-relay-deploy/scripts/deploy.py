@@ -28,6 +28,7 @@ BLOCKED_ARCHIVE_SHA256 = frozenset({
     "1d942bd304bdc9f8e053f8bfb53ef99bed6bd368299658f0265072861d9eff4c",  # 2.0.0-docs1
     "bca8f701b674a30500ab2ee96e865959dc58aebf0a06befb1ef673ddbcf55fbe",  # 2.0.0-comments1
     "91d428cab6f7b59ca25210539e0d8655d280992b83ffd99c3238eb567c268ea5",  # 2.1.0-rc1
+    "f799e2e0509420d67b895d8150c240af28f0a5f3e3dd4b9b4285aa5cd795ddfb",  # 2.1.0-rc2 local candidate
 })
 
 

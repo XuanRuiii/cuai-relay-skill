@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synchronize an authorized CUAI purchaser catalog into a downstream relay."""
+"""Synchronize downstream-selected CUAI pools without importing CUAI prices."""
 import argparse
 import datetime as dt
 import fcntl
@@ -17,22 +17,28 @@ import subprocess
 import sys
 import time
 import urllib.error
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 import urllib.request
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from deploy import MARKER, read_env, base_url
 from onboard import NoRedirect, save_private, BASE
 
-SUPPORTED = {"openai", "anthropic", "gemini"}
-MONEY_FIELDS = ("input_price", "output_price", "cache_read_price", "cache_write_price",
-                "cache_write_1h_price", "image_input_price", "image_output_price", "per_request_price")
-CARD_FACTORS = ("fast_multiplier", "flex_multiplier")
-INTERVAL_FACTORS = ("input_multiplier", "output_multiplier", "cache_write_multiplier", "cache_read_multiplier")
-EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-CATEGORIES = {"stable", "discount", "enterprise", "visual"}
+CATALOG_ROUTE = "/api/v2/relay/catalog"
+KEYS_ROUTE = "/api/v2/relay/keys/reconcile"
+USAGE_ROUTE = "/api/v2/relay/usage"
+STATUS_ROUTE = "/api/v2/relay/status"
+SELECTION = "cuai-relay-pools.json"
+STATE = ".cuai-sync-state.json"
+AUTHORIZATION = ".cuai-sync-authorization.json"
 SYNCHRONIZATION_TOKEN = re.compile(r"cuai_sync_[0-9a-f]{64}")
 MODEL_TOKEN = re.compile(r"[A-Za-z0-9._~-]+[0-9a-f]{64}")
+POOL_ID = re.compile(r"svc_[0-9a-f]{24}")
+MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,127}")
+REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}")
+HOST_TEXT = re.compile(
+    r"(?i)(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}(?![a-z0-9-])"
+    r"|(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])"
+)
 
 
 def is_loopback(hostname):
@@ -100,8 +106,8 @@ class Client:
 def preflight(target, downstream_url=None):
     failures = []
     routes = [
-        ("CUAI 主站", lambda: BASE, "/api/v1/relay/catalog"),
-        ("本站", lambda: downstream_url or local_url(target), "/api/v1/relay/authorizations"),
+        ("CUAI 主站", lambda: BASE, CATALOG_ROUTE),
+        ("本站", lambda: downstream_url or local_url(target), STATUS_ROUTE),
     ]
     for name, url, path in routes:
         try:
@@ -146,11 +152,11 @@ def authorize(target, session_file, days, readonly=False, session_kind=None, ins
     contract_timestamp(auth["expires_at"])
     if not positive_id(auth["id"]):
         raise ValueError("CUAI 安装授权 ID 无效。")
-    save_private(target / ".cuai-sync-authorization.json", {
+    save_private(target / AUTHORIZATION, {
         "id": auth["id"], "token": auth["token"], "expires_at": auth["expires_at"],
     })
     return {"authorization_id": auth["id"], "expires_at": auth["expires_at"],
-            "private_file": str(target / ".cuai-sync-authorization.json")}
+            "private_file": str(target / AUTHORIZATION)}
 
 
 def positive_id(value):
@@ -158,7 +164,7 @@ def positive_id(value):
 
 
 def valid_pool_id(value):
-    return positive_id(value) or isinstance(value, str) and re.fullmatch(r"svc_[0-9a-f]{24}", value) is not None
+    return isinstance(value, str) and POOL_ID.fullmatch(value) is not None
 
 
 def valid_bearer(value):
@@ -184,158 +190,96 @@ def contract_timestamp(value):
     return timestamp
 
 
-def public_label(value, allow_empty=False):
-    if (not isinstance(value, str) or len(value) > 255 or "://" in value
-            or (not value.isprintable() if value else not allow_empty)):
-        raise ValueError("CUAI 目录包含无效的公开名称或标签。")
+def public_label(value):
+    if (not isinstance(value, str) or not value.strip() or len(value) > 255
+            or not value.isprintable() or "//" in value or "@" in value or HOST_TEXT.search(value)):
+        raise ValueError("CUAI 目录包含无效的公开名称。")
     return value
 
 
-def numeric_fields(record, money, multipliers):
-    result = {}
-    for field in (*money, *multipliers):
-        if field not in record:
-            continue
-        value = record[field]
-        if value is not None and (type(value) not in (float, int) or not math.isfinite(value) or value < 0
-                                  or field in multipliers and value == 0):
-            raise ValueError("CUAI 价卡包含无效的金额或倍率。")
-        result[field] = value
-    return result
-
-
-def public_price(card, model_name, platform):
-    if card["models"] != [model_name] or card["platform"] != platform:
-        raise ValueError("模型、价卡与号池协议不匹配。")
-    mode = card["billing_mode"]
-    if mode not in ("", "token", "per_request", "image", "video"):
-        raise ValueError("CUAI 价卡计费方式无效。")
-    fields = {"models": [model_name], "platform": platform, "billing_mode": mode}
-    fields.update(numeric_fields(card, MONEY_FIELDS, CARD_FACTORS))
-    for flag in ("use_custom_intervals", "round_to_cuai_quota"):
-        if flag in card:
-            fields[flag] = contract_flag(card[flag])
-    efforts = card.get("reasoning_effort_multipliers")
-    if efforts is not None:
-        if not isinstance(efforts, dict) or not efforts.keys() <= EFFORTS:
-            raise ValueError("CUAI 推理档位无效。")
-        values = numeric_fields(efforts, (), tuple(efforts))
-        if any(value is None for value in values.values()):
-            raise ValueError("CUAI 推理档位倍率无效。")
-        fields["reasoning_effort_multipliers"] = values
-    fields["intervals"] = None if card["intervals"] is None else []
-    for interval in price_records(card)[1:]:
-        row = numeric_fields(interval, MONEY_FIELDS, INTERVAL_FACTORS)
-        for key in ("min_tokens", "max_tokens", "sort_order"):
-            if key in interval:
-                value = interval[key]
-                if not (type(value) is int or key == "max_tokens" and value is None):
-                    raise ValueError("CUAI 计费阶梯范围无效。")
-                row[key] = value
-        if "tier_label" in interval:
-            row["tier_label"] = public_label(interval["tier_label"], allow_empty=True)
-        fields["intervals"].append(row)
-    return fields
-
-
-def contract_flag(value):
-    if type(value) is not bool:
-        raise ValueError("CUAI 目录布尔字段无效。")
-    return value
-
-
-def checked_catalog(snapshot, expected_user=None):
-    if snapshot["schema_version"] != 1 or snapshot["complete"] is not True or snapshot["currency"] != "USD":
-        raise ValueError("需要完整的 USD v1 采购账号快照。")
-    if not positive_id(snapshot["user_id"]) or not isinstance(snapshot["revision"], str) or not re.fullmatch(
-            r"[A-Za-z0-9_-]{1,128}", snapshot["revision"]):
-        raise ValueError("CUAI 目录的账号或版本无效。")
-    contract_timestamp(snapshot["generated_at"])
-    if expected_user is not None and snapshot["user_id"] != expected_user:
-        raise ValueError("快照属于另一个 CUAI 账号。")
+def checked_catalog(snapshot):
+    if (not isinstance(snapshot, dict)
+            or snapshot.keys() != {"schema_version", "complete", "user_id", "revision", "groups"}
+            or snapshot["schema_version"] != 2 or snapshot["complete"] is not True
+            or not positive_id(snapshot["user_id"]) or not isinstance(snapshot["revision"], str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", snapshot["revision"])
+            or not isinstance(snapshot["groups"], list)):
+        raise ValueError("需要完整的 CUAI v2 公开目录。")
     seen = set()
     for group in snapshot["groups"]:
-        if not valid_pool_id(group["id"]) or group["id"] in seen:
-            raise ValueError("无效或重复的号池 ID。")
+        if (not isinstance(group, dict) or group.keys() != {"id", "name", "platform", "models"}
+                or not valid_pool_id(group["id"]) or group["id"] in seen
+                or group["platform"] not in ("openai", "anthropic", "gemini")
+                or not isinstance(group["models"], list)):
+            raise ValueError("CUAI v2 目录的号池标识、字段或协议无效。")
         seen.add(group["id"])
-        if group["platform"] not in SUPPORTED:
-            continue
         public_label(group["name"])
-        categories = group.get("pool_types", [])
-        if group.get("pool_type", "") not in CATEGORIES | {""} or not isinstance(categories, list) or any(
-                not isinstance(item, str) or item not in CATEGORIES for item in categories):
-            raise ValueError("CUAI 目录中的号池分类无效。")
-        for flag in ("peak_enabled", "long_context_pricing_enabled", "allow_image_generation", "image_count_billing"):
-            contract_flag(group[flag])
         names = set()
         for model in group["models"]:
+            if not isinstance(model, dict) or model.keys() != {"name"}:
+                raise ValueError("CUAI v2 目录只应提供公开模型名。")
             name = public_label(model["name"])
-            if name in names:
-                raise ValueError("重复模型。")
-            names.add(name)
+            if not MODEL_NAME.fullmatch(name) or name.lower() in names:
+                raise ValueError("CUAI v2 目录的模型名无效或重复。")
+            names.add(name.lower())
     return snapshot
 
 
-def price_records(card):
-    # Go serializes an unconfigured interval slice as JSON null.
-    intervals = card["intervals"]
-    if intervals is None:
-        return [card]
-    if not isinstance(intervals, list) or any(not isinstance(interval, dict) for interval in intervals):
-        raise ValueError("CUAI 价卡阶梯无效。")
-    return [card, *intervals]
-
-
-def clock_seconds(raw):
-    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,2}:[0-9]{1,2}(?::[0-9]{1,2})?", raw):
-        raise ValueError("无效的计费时间。")
-    values = [int(v) for v in raw.split(":")]
-    if len(values) == 2:
-        values.append(0)
-    if len(values) != 3 or not 0 <= values[0] <= 23 or not all(0 <= n <= 59 for n in values[1:]):
-        raise ValueError("无效的计费时间。")
-    return values[0] * 3600 + values[1] * 60 + values[2]
-
-
-def active_multiplier(schedule, at):
-    if schedule is None or not schedule["periods"]:
-        return 1.
+def read_selection(target, state):
+    path = target / SELECTION
     try:
-        local = at.astimezone(ZoneInfo(schedule["timezone"]))
-    except (TypeError, ValueError, ZoneInfoNotFoundError):
-        raise ValueError("CUAI 计费时段的时区无效。") from None
-    if schedule.get("weekdays_only", False) and local.weekday() >= 5:
-        return 1.
-    second = local.hour * 3600 + local.minute * 60 + local.second
-    for period in schedule["periods"]:
-        start = clock_seconds(period["start_time"])
-        end = clock_seconds(period["end_time"]) or 86400
-        if start <= second < end:
-            value = period["multiplier"]
-            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-                raise ValueError("无效的时段倍率。")
-            return value
-    return 1.
+        selection = json.loads(path.read_text())
+    except FileNotFoundError:
+        if state["groups"]:
+            raise ValueError("已有同步号池，请先提供 cuai-relay-pools.json；使用空列表可明确停用全部。") from None
+        return set()
+    if (not isinstance(selection, dict) or selection.keys() != {"enabled"}
+            or not isinstance(selection["enabled"], list)
+            or any(not valid_pool_id(pool) for pool in selection["enabled"])
+            or len(set(selection["enabled"])) != len(selection["enabled"])):
+        raise ValueError("cuai-relay-pools.json 的 enabled 只接受不重复的 CUAI 公开号池 ID。")
+    return set(selection["enabled"])
 
 
-def materialize(group, at):
-    cards = []
-    for model in group["models"]:
-        raw = model["pricing"]
-        card = public_price(raw, model["name"], group["platform"])
-        multiplier = active_multiplier(raw.get("time_pricing"), at)
-        if group["peak_enabled"] and card["billing_mode"] in ("", "token"):
-            peak = {"timezone": group["peak_timezone"], "periods": [{
-                "start_time": group["peak_start"], "end_time": group["peak_end"],
-                "multiplier": group["peak_multiplier"],
-            }]}
-            multiplier *= active_multiplier(peak, at)
-        for record in price_records(card):
-            for field in MONEY_FIELDS:
-                if record.get(field) is not None:
-                    record[field] *= multiplier
-        cards.append(card)
-    return cards
+def relay_client(target):
+    auth = json.loads((target / AUTHORIZATION).read_text())
+    if not isinstance(auth["token"], str) or not SYNCHRONIZATION_TOKEN.fullmatch(auth["token"]):
+        raise ValueError("本站保存的 CUAI 安装同步令牌无效，请重新授权。")
+    return Client(BASE, auth["token"])
+
+
+def catalog(target):
+    snapshot = checked_catalog(relay_client(target).call("GET", CATALOG_ROUTE))
+    return {"revision": snapshot["revision"], "groups": snapshot["groups"]}
+
+
+def usage(target, pool_id, request_id=None, page=1):
+    if (not valid_pool_id(pool_id) or not positive_id(page)
+            or request_id is not None and (not isinstance(request_id, str)
+                or not REQUEST_ID.fullmatch(request_id) or HOST_TEXT.search(request_id))):
+        raise ValueError("CUAI 公开号池 ID、请求 ID 或页码无效。")
+    query = {"group_id": pool_id, "page": page}
+    if request_id is not None:
+        query["request_id"] = request_id
+    result = relay_client(target).call("GET", USAGE_ROUTE + "?" + urlencode(query))
+    if not isinstance(result, dict) or result.get("currency") != "USD" or not isinstance(result.get("data"), list):
+        raise ValueError("CUAI 未返回 USD 实扣账单。")
+    records = []
+    for row in result["data"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("request_id"), str)
+                or row["request_id"] and (not REQUEST_ID.fullmatch(row["request_id"]) or HOST_TEXT.search(row["request_id"]))
+                or type(row.get("actual_cost")) not in (int, float)
+                or not math.isfinite(row["actual_cost"]) or row["actual_cost"] < 0):
+            raise ValueError("CUAI 实扣账单包含无效的请求或金额。")
+        contract_timestamp(row.get("created_at"))
+        records.append({name: row[name] for name in ("request_id", "created_at", "actual_cost")})
+    paging = {}
+    for field in ("page", "page_size", "total"):
+        if field in result:
+            if type(result[field]) is not int or result[field] < 0:
+                raise ValueError("CUAI 实扣账单的分页无效。")
+            paging[field] = result[field]
+    return {"currency": "USD", "data": records, **paging}
 
 
 def local_url(target):
@@ -363,202 +307,244 @@ def local_client(target):
     return client
 
 
-def prepare_snapshot(target, snapshot, at):
-    state_file = target / ".cuai-sync-state.json"
-    state = {"user_id": snapshot["user_id"], "groups": {}, "last_success": None}
-    if state_file.exists():
-        state = json.loads(state_file.read_text())
-    checked_catalog(snapshot, state["user_id"])
-    sources = {group["id"]: group for group in snapshot["groups"] if group["platform"] in SUPPORTED}
-    old_id_types = {gid.startswith("svc_") for gid in state["groups"]}
-    new_id_types = {isinstance(gid, str) for gid in sources}
-    if len(new_id_types) > 1 or (old_id_types and new_id_types and old_id_types != new_id_types):
-        raise ValueError("CUAI 号池 ID 格式已变更，请先迁移原有映射，再同步本站号池和售价。")
-    cards = {gid: materialize(source, at) for gid, source in sources.items()}
-    return state, cards
+def bound_local_client(target):
+    local = local_client(target)
+    profile = local.call("GET", STATUS_ROUTE)
+    if not isinstance(profile, dict) or profile.get("cuai_only") is not True:
+        raise ValueError("本站未确认强制只连接 CUAI，请使用经过审查的 CUAI 专用运行包。")
+    return local
 
 
-def import_snapshot(target, snapshot, key_data, local, at, state, prepared_cards):
-    state_file = target / ".cuai-sync-state.json"
-    if key_data["user_id"] != state["user_id"]:
-        raise ValueError("Key 清单属于其他账号。")
-    keys = {}
-    for key in key_data["keys"]:
-        gid = key["group_id"]
-        if not valid_pool_id(gid) or gid in keys:
-            raise ValueError("CUAI Key 清单包含无效或重复的号池 ID。")
-        keys[gid] = key
-    cards_by_group = {}
-    for gid, cards in prepared_cards.items():
-        if gid not in keys:
-            raise ValueError("号池在获取快照后发生变更，请重新同步。")
-        key = keys[gid]
-        expiry = key["expires_at"]
-        if key["status"] != "active" or expiry is not None and contract_timestamp(expiry) <= at:
+def prepare_snapshot(target, snapshot):
+    checked_catalog(snapshot)
+    try:
+        state = json.loads((target / STATE).read_text())
+    except FileNotFoundError:
+        state = {"user_id": snapshot["user_id"], "groups": {}, "last_success": None}
+    if snapshot["user_id"] != state["user_id"]:
+        raise ValueError("目录属于另一个 CUAI 账号。")
+    if any(not valid_pool_id(gid) for gid in state["groups"]):
+        raise ValueError("旧号池使用数字 ID，请显式迁移已有映射后再连接 CUAI v2。")
+    selected = read_selection(target, state)
+    active_sources = {g["id"]: g for g in snapshot["groups"] if g["id"] in selected and g["models"]}
+    return state, selected, active_sources
+
+
+def active_keys(key_data, user_id, expected, at):
+    if (not isinstance(key_data, dict) or key_data.keys() != {"user_id", "keys"}
+            or key_data["user_id"] != user_id or not isinstance(key_data["keys"], list)):
+        raise ValueError("CUAI Key 清单与当前账号或 v2 契约不符。")
+    seen = set()
+    active = {}
+    for entry in key_data["keys"]:
+        if (not isinstance(entry, dict) or entry.keys() not in ({"group_id", "status", "expires_at"},
+                {"group_id", "key", "status", "expires_at"}) or not valid_pool_id(entry["group_id"])
+                or entry["group_id"] not in expected or entry["group_id"] in seen):
+            raise ValueError("CUAI Key 清单含重复、无效或未经本站选择的号池。")
+        gid = entry["group_id"]
+        seen.add(gid)
+        expiry = entry["expires_at"]
+        expired = expiry is not None and contract_timestamp(expiry) <= at
+        if entry["status"] != "active" or expired:
             continue
-        if not isinstance(key.get("key"), str) or not MODEL_TOKEN.fullmatch(key["key"]):
+        key = entry.get("key")
+        if not isinstance(key, str) or not MODEL_TOKEN.fullmatch(key):
             raise ValueError("CUAI 未返回格式正确的托管模型 Key。")
-        cards_by_group[gid] = cards
-    groups = local.all("/api/v1/admin/groups")
-    accounts = local.all("/api/v1/admin/accounts")
-    groups_by_id = {g["id"]: g for g in groups}
-    accounts_by_id = {a["id"]: a for a in accounts}
-    current = set()
-    changed = 0
-    unsupported = []
-    for source in snapshot["groups"]:
-        gid = source["id"]
-        if source["platform"] not in SUPPORTED:
-            unsupported.append(gid)
-            continue
-        link = state["groups"].get(str(gid))
-        if gid not in cards_by_group:
-            continue
-        key = keys[gid]
-        name = "CUAI-{}-{}".format(state["user_id"], gid)
-        cards = cards_by_group[gid]
-        if cards:
-            current.add(str(gid))
-        if link is None:
-            matching = [g for g in groups if g["name"] == name]
-            if len(matching) > 1:
-                raise ValueError("本地号池名称冲突。")
-            if matching:
-                group = matching[0]
-            else:
-                group = local.call("POST", "/api/v1/admin/groups", {
-                    "name": name, "description": source["name"], "platform": source["platform"],
-                    "rate_multiplier": 1, "subscription_type": "standard",
-                    "long_context_pricing_enabled": source["long_context_pricing_enabled"], "model_pricing": cards,
-                    "allow_image_generation": source["allow_image_generation"], "image_count_billing": source["image_count_billing"],
-                }, "relay-create-group-" + name)
-                groups.append(group)
-            groups_by_id[group["id"]] = group
-            link = {"group_id": group["id"], "account_id": None, "disabled_by_sync": False}
-            state["groups"][str(gid)] = link
-            save_private(state_file, state)
-        group = groups_by_id[link["group_id"]]
-        if group["platform"] != source["platform"]:
-            raise ValueError("本地号池协议与源号池不一致，需要显式迁移。")
-        pool_categories = {
-            "pool_type": source.get("pool_type", ""),
-            "pool_types": source.get("pool_types", []),
-        }
-        signature = hashlib.sha256(json.dumps({
-            "cards": cards, "key_hash": hashlib.sha256(key["key"].encode()).hexdigest(),
-            "name": source["name"],
-            "long_context": source["long_context_pricing_enabled"],
-            "allow_images": source["allow_image_generation"], "image_count": source["image_count_billing"],
-            **pool_categories,
-        }, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        restore_account = bool(cards) and link["disabled_by_sync"]
-        restore_group = bool(cards) and link.get("group_disabled_by_sync", False)
-        if link.get("applied_signature") == signature and not (restore_account or restore_group) and link["account_id"] in accounts_by_id:
-            continue
-        credential = {"base_url": BASE, "api_key": key["key"]}
-        cost_meta = {
-            "source": "cuai", "source_base_url": BASE,
-            "key_fingerprint": hashlib.sha256(key["key"].encode()).hexdigest(),
-            "catalog_revision": snapshot["revision"], "verified_at": snapshot["generated_at"],
-        }
-        extra = {
-            "cuai_models": [m["name"] for m in source["models"]],
-            "cuai_upstream_cost_pricing": cards, "cuai_upstream_cost_metadata": cost_meta,
-            "cuai_relay_source": {"user_id": state["user_id"], "group_id": gid},
-        }
-        if link["account_id"] is None:
-            matching = [a for a in accounts if a["name"] == name]
-            if len(matching) > 1:
-                raise ValueError("本地连接名称冲突。")
-            if matching:
-                account = matching[0]
-            else:
-                account = local.call("POST", "/api/v1/admin/accounts", {
-                    "name": name, "platform": source["platform"], "type": "apikey",
-                    "credentials": credential, "extra": extra, "group_ids": [group["id"]],
-                    "concurrency": 1, "priority": 1,
-                }, "relay-create-account-" + name)
-                accounts.append(account)
-            accounts_by_id[account["id"]] = account
-            link["account_id"] = account["id"]
-            save_private(state_file, state)
-        account = accounts_by_id[link["account_id"]]
-        owner = account.get("extra", {}).get("cuai_relay_source")
-        if owner is not None and owner != extra["cuai_relay_source"]:
-            raise ValueError("本地连接属于另一同步源。")
-        # Read the existing object and merge runtime metadata; never replace
-        # local sale coefficients, independent media rates or operator limits.
-        merged_extra = dict(account.get("extra") or {})
-        merged_extra.update(extra)
-        account_update = {"name": account["name"], "credentials": credential, "extra": merged_extra}
-        group_update = {"name": group["name"], "long_context_pricing_enabled": source["long_context_pricing_enabled"],
-                        "allow_image_generation": source["allow_image_generation"], "image_count_billing": source["image_count_billing"],
-                        "model_allowlist": {"enabled": bool(cards), "models": [m["name"] for m in source["models"]]}}
-        if restore_account:
-            account_update["status"] = "active"
-        if restore_group:
-            group_update["status"] = "active"
-        local.call("PUT", "/api/v1/admin/accounts/" + str(account["id"]), account_update)
-        local.call("PUT", "/api/v1/relay/groups/" + str(group["id"]) + "/pricing", {
-            "name": source["name"], "revision": snapshot["revision"], "prices": cards,
-            **pool_categories,
-        })
-        local.call("PUT", "/api/v1/admin/groups/" + str(group["id"]), group_update)
-        if restore_account:
-            link["disabled_by_sync"] = False
-        if restore_group:
-            link["group_disabled_by_sync"] = False
-        link.pop("source_name", None)
-        link["revision"] = snapshot["revision"]
-        link["applied_signature"] = signature
+        active[gid] = key
+    if seen != set(expected):
+        raise ValueError("CUAI Key 清单遗漏了所选号池，请重新同步。")
+    return active
+
+
+def managed_name(user_id, gid):
+    return "CUAI-{}-{}".format(user_id, gid)
+
+
+def update_local(local, resource, record, payload):
+    return local.call("PUT", "/api/v1/admin/{}/{}".format(resource, record["id"]), payload)
+
+
+def priced_models(group, offered):
+    # Exact prices explicitly configured in this downstream group. New public
+    # aliases never receive the CUAI purchase price or an unrelated fallback.
+    priced = {model.lower() for card in group.get("model_pricing") or [] for model in card["models"]}
+    return [model for model in offered if model.lower() in priced]
+
+
+def ensure_local_group(local, groups_by_id, name, source, link, state_file, state):
+    if link["group_id"] is None:
+        group = next((item for item in groups_by_id.values() if item["name"] == name), None)
+        if group is None:
+            group = local.call("POST", "/api/v1/admin/groups", {
+                "name": name, "description": source["name"], "platform": source["platform"],
+                "rate_multiplier": 1, "subscription_type": "standard", "is_exclusive": True,
+            }, "relay-create-group-" + name)
+        link["group_id"] = group["id"]
+        groups_by_id[group["id"]] = group
         save_private(state_file, state)
-        changed += 1
+    group = groups_by_id.get(link["group_id"])
+    if group is None or group["platform"] != source["platform"]:
+        raise ValueError("本地号池已删除或协议不同，需要显式核对映射。")
+    if link.get("initializing"):
+        if group["status"] != "inactive":
+            # The legacy local create endpoint starts groups active. It has
+            # no account at this point; only bind a key after disabling it.
+            group = update_local(local, "groups", group, {"status": "inactive"})
+            if group["status"] != "inactive":
+                raise RuntimeError("本站未确认新号池已停用；未绑定模型 Key。")
+            groups_by_id[group["id"]] = group
+        del link["initializing"]
+        save_private(state_file, state)
+    return group
+
+
+def ensure_local_account(local, accounts_by_id, group, source, name, owner, models, key, link, state_file, state):
+    credential = {"base_url": BASE, "api_key": key}
+    extra = {"cuai_relay_source": owner, "cuai_models": models}
+    fingerprint = hashlib.sha256(key.encode()).hexdigest()
+    account = accounts_by_id.get(link["account_id"])
+    created = False
+    if link["account_id"] is None:
+        account = next((item for item in accounts_by_id.values() if item["name"] == name), None)
+        if account is None:
+            result = local.call("POST", "/api/v1/admin/accounts", {
+                "name": name, "platform": source["platform"], "type": "apikey", "credentials": credential,
+                "extra": extra, "group_ids": [group["id"]], "concurrency": 1, "priority": 1,
+            }, "relay-create-account-" + name)
+            # The create DTO can omit group_ids. Confirm the persisted binding.
+            account = local.call("GET", "/api/v1/admin/accounts/" + str(result["id"]))
+            created = True
+            link["key_fingerprint"] = fingerprint
+        if (account.get("extra") or {}).get("cuai_relay_source") != owner:
+            raise ValueError("本地连接名称冲突或归属不同。")
+        link["account_id"] = account["id"]
+        accounts_by_id[account["id"]] = account
+        save_private(state_file, state)
+    if (account is None or account["platform"] != source["platform"] or account["type"] != "apikey"
+            or account.get("group_ids") != [group["id"]]
+            or (account.get("extra") or {}).get("cuai_relay_source") != owner):
+        raise ValueError("本地连接已删除或关联发生变更，需要核对本站映射。")
+    existing = account.get("extra") or {}
+    desired = {**existing, **extra}
+    # A reconnect of an RC3 public-ID mapping can retain local sale cards,
+    # while obsolete automatically imported CUAI cost metadata is discarded.
+    desired.pop("cuai_upstream_cost_pricing", None)
+    desired.pop("cuai_upstream_cost_metadata", None)
+    updates = {}
+    if existing != desired:
+        updates["extra"] = desired
+    if (link.get("key_fingerprint") != fingerprint or (account.get("credentials") or {}).get("base_url") != BASE
+            or (account.get("credentials_status") or {}).get("has_api_key") is False):
+        updates["credentials"] = credential
+    if link.get("disabled_by_sync") and account["status"] == "inactive":
+        updates["status"] = "active"
+    if updates:
+        account = update_local(local, "accounts", account, updates)
+        accounts_by_id[account["id"]] = account
+    link["key_fingerprint"] = fingerprint
+    link["disabled_by_sync"] = False
+    return account, bool(updates or created)
+
+
+def stop_local(local, records, resource, link, identifier, flag, state_file, state):
+    record = records.get(link[identifier])
+    if record is None or record["status"] != "active":
+        return False
+    # Persist transition ownership before an ambiguous connection failure.
+    link[flag] = True
+    save_private(state_file, state)
+    updated = update_local(local, resource, record, {"status": "inactive"})
+    if updated["status"] != "inactive":
+        raise RuntimeError("本站未确认由同步停用的号池或连接已停止。")
+    return True
+
+
+def import_snapshot(target, snapshot, local, at, state, selected, sources, keys):
+    state_file = target / STATE
+    changed = 0
+    waiting = []
+    if state["groups"] or keys:
+        groups_by_id = {group["id"]: group for group in local.all("/api/v1/admin/groups")}
+        accounts_by_id = {account["id"]: account for account in local.all("/api/v1/admin/accounts")}
     for gid, link in state["groups"].items():
-        if gid in current:
+        if gid in keys:
             continue
-        group = groups_by_id.get(link["group_id"])
-        account = accounts_by_id.get(link["account_id"])
-        for resource, record, flag in (
-            ("groups", group, "group_disabled_by_sync"),
-            ("accounts", account, "disabled_by_sync"),
-        ):
-            if record is not None and record["status"] == "active":
-                # Persist ownership of the transition before sending the PUT, so
-                # a timeout after the server commits can still be retried safely.
-                link[flag] = True
-                save_private(state_file, state)
-                local.call("PUT", "/api/v1/admin/{}/{}".format(resource, record["id"]),
-                           {"status": "inactive"})
+        group_stopped = stop_local(local, groups_by_id, "groups", link, "group_id", "group_disabled_by_sync", state_file, state)
+        account_stopped = stop_local(local, accounts_by_id, "accounts", link, "account_id", "disabled_by_sync", state_file, state)
+        changed += bool(group_stopped or account_stopped)
+    for gid, key in keys.items():
+        source = sources[gid]
+        name = managed_name(state["user_id"], gid)
+        link = state["groups"].get(gid)
+        created = link is None
+        if created:
+            if any(item["name"] == name for item in groups_by_id.values()):
+                raise ValueError("本地号池名称冲突，请核对本站映射。")
+            link = {"group_id": None, "account_id": None, "initializing": True}
+            state["groups"][gid] = link
+            save_private(state_file, state)
+        group = ensure_local_group(local, groups_by_id, name, source, link, state_file, state)
+        offered = [model["name"] for model in source["models"]]
+        available = priced_models(group, offered)
+        updates = {}
+        restore, stopped = False, False
+        if available:
+            desired = {"enabled": True, "models": available}
+            if group.get("model_allowlist") != desired:
+                updates["model_allowlist"] = desired
+            restore = link.get("group_disabled_by_sync") and group["status"] == "inactive"
+            if updates:
+                group = update_local(local, "groups", group, updates)
+        else:
+            stopped = stop_local(local, groups_by_id, "groups", link, "group_id",
+                                 "group_disabled_by_sync", state_file, state)
+            account_stopped = stop_local(local, accounts_by_id, "accounts", link, "account_id",
+                                         "disabled_by_sync", state_file, state)
+            stopped = stopped or account_stopped
+            waiting.append(gid)
+        account, account_changed = None, False
+        if available:
+            owner = {"user_id": state["user_id"], "group_id": gid}
+            account, account_changed = ensure_local_account(local, accounts_by_id, group, source, name, owner,
+                                                            available, key, link, state_file, state)
+        if restore:
+            group = update_local(local, "groups", group, {"status": "active"})
+            link["group_disabled_by_sync"] = False
+        if available and (group["status"] != "active" or account["status"] != "active"):
+            waiting.append(gid)
+        changed += bool(created or updates or account_changed or restore or stopped)
     state["last_success"] = at.isoformat()
     state["revision"] = snapshot["revision"]
     save_private(state_file, state)
-    return {"updated_groups": changed, "unsupported_groups": unsupported, "revision": snapshot["revision"],
+    return {"updated_groups": changed, "selected_groups": sorted(selected),
+            "unavailable_selected_groups": sorted(selected - keys.keys()),
+            "waiting_for_local_activation": sorted(waiting), "revision": snapshot["revision"],
             "last_success": state["last_success"], "real_model_call_verified": False}
 
 
-def synchronize(target):
+def synchronize(target, local=None):
     with (target / ".cuai-sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        auth = json.loads((target / ".cuai-sync-authorization.json").read_text())
-        if not isinstance(auth["token"], str) or not SYNCHRONIZATION_TOKEN.fullmatch(auth["token"]):
-            raise ValueError("本站保存的 CUAI 安装同步令牌无效，请重新授权。")
-        client = Client(BASE, auth["token"])
-        snapshot = client.call("GET", "/api/v1/relay/catalog")
+        client = relay_client(target)
+        snapshot = client.call("GET", CATALOG_ROUTE)
+        state, selected, sources = prepare_snapshot(target, snapshot)
+        local = local or bound_local_client(target)
         at = dt.datetime.now(dt.timezone.utc)
-        state, cards = prepare_snapshot(target, snapshot, at)
-        local = local_client(target)
-        keys = client.call("POST", "/api/v1/relay/keys/reconcile", {})
-        return import_snapshot(target, snapshot, keys, local, at, state, cards)
+        keys = {}
+        if sources:
+            key_data = client.call("POST", KEYS_ROUTE, {"group_ids": sorted(sources)})
+            keys = active_keys(key_data, state["user_id"], sources, at)
+        return import_snapshot(target, snapshot, local, at, state, selected, sources, keys)
 
 
 def connect(target, session_file, days, session_kind=None, installation_name=None):
     preflight(target)
-    auth = target / ".cuai-sync-authorization.json"
+    local = bound_local_client(target)
     authorization = None
-    if not auth.is_file():
+    if not (target / AUTHORIZATION).is_file():
         authorization = authorize(target, session_file, days, session_kind=session_kind,
                                   installation_name=installation_name)
-    result = synchronize(target)
+    result = synchronize(target, local)
     if authorization is not None:
         result["authorization"] = authorization
     return result
@@ -567,8 +553,8 @@ def connect(target, session_file, days, session_kind=None, installation_name=Non
 def install_service(target, interval):
     if os.geteuid() != 0 or not shutil.which("systemctl"):
         raise RuntimeError("后台自动同步需要在 Linux 主机以 root 运行 install-service；不会自动提权。")
-    state = target / ".cuai-sync-state.json"
-    if (not (target / ".cuai-sync-authorization.json").is_file() or not state.is_file()
+    state = target / STATE
+    if (not (target / AUTHORIZATION).is_file() or not state.is_file()
             or not json.loads(state.read_text()).get("last_success")):
         raise RuntimeError("请先成功执行 connect 或 once，再安装后台服务。")
     runtime = target / ".cuai-sync-runtime"
@@ -599,12 +585,16 @@ def install_service(target, interval):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["preflight", "connect", "authorize", "once", "watch", "install-service"])
+    p.add_argument("action", choices=["preflight", "connect", "authorize", "catalog", "usage",
+                                      "once", "watch", "install-service"])
     p.add_argument("--target", type=Path)
     p.add_argument("--local-url", help="anonymous preflight for an existing site URL")
     p.add_argument("--session-file", type=Path)
     p.add_argument("--session-kind", choices=["browser", "native"])
     p.add_argument("--installation-name")
+    p.add_argument("--pool-id")
+    p.add_argument("--request-id")
+    p.add_argument("--page", type=int, default=1)
     p.add_argument("--days", type=int, default=365)
     p.add_argument("--interval", type=int, default=60)
     a = p.parse_args()
@@ -619,6 +609,10 @@ def main():
         p.error("--days must be between 1 and 3650")
     if a.action not in {"connect", "authorize"} and (a.session_file or a.session_kind or a.installation_name):
         p.error("session and installation options require connect or authorize")
+    if a.action == "usage" and not a.pool_id:
+        p.error("usage requires --pool-id")
+    if a.action != "usage" and (a.pool_id or a.request_id or a.page != 1):
+        p.error("--pool-id, --request-id and --page are only for usage")
     while True:
         try:
             if a.action == "preflight":
@@ -626,8 +620,14 @@ def main():
             elif a.action == "connect":
                 result = connect(target, a.session_file, a.days, a.session_kind, a.installation_name)
             elif a.action == "authorize":
+                preflight(target)
+                bound_local_client(target)
                 result = authorize(target, a.session_file, a.days, session_kind=a.session_kind,
                                    installation_name=a.installation_name)
+            elif a.action == "catalog":
+                result = catalog(target)
+            elif a.action == "usage":
+                result = usage(target, a.pool_id, a.request_id, a.page)
             elif a.action == "install-service":
                 result = install_service(target, a.interval)
             else:

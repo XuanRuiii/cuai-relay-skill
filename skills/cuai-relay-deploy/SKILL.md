@@ -1,27 +1,19 @@
 ---
 name: cuai-relay-deploy
-description: 部署或接入 CUAI backend192 下游中转站。本人授权后使用 CUAI 签发的凭据创建号池 Key，同步模型与应付价并保留本站售价。用于 CUAI 下游部署、同步或接入排故。
+description: 接入只使用 CUAI backend192 的下游中转站。站主从获授权公开号池中自主选择，独立设置本站售价，按 CUAI 实扣查账。用于 CUAI 下游部署、号池同步或接入排故。
 license: MIT
 ---
 
 # CUAI 下游中转站
 
-下游有自己的站点、数据库和客户。所有模型请求与账号同步均经 `https://cuai.de5.net`。使用 CUAI 签发的安装令牌和模型 Key。无需索取供应商地址、密钥、账号或 CUAI 管理员凭据。
+本站的模型连接使用 CUAI 公网入口 `https://cuai.de5.net` 和 CUAI 签发的模型 Key。部署或接入使用已审查的 CUAI 专用运行版。供应商账号、URL、Key 和计价配置由 CUAI 主站持有。
 
-## 选择入口
+## 接入流程
 
-- **已有站点。** 在其主机运行 `scripts/sync.py preflight --local-url http://127.0.0.1:8080`，或用 `--target /absolute/path/cuai-relay` 从安装配置读地址。接口匿名返回 `401` 表示到达鉴权入口；`404` 表示该入口尚未就绪。
-- **新建站点。** 读 [部署说明](references/deployment.md)，使用经独立审查的精简下游 ZIP 与可信 SHA-256。部署需要目标主机、目录和管理员邮箱。
-- **主站配置。** 主站接口缺失时，向有权限的维护者提供 [CUAI 主站配置](references/cuai-main.md)。
-
-## 首次接入
-
-1. 让本站管理员通过 `/native/admin/dashboard` 阅读并确认管理员协议。协助下游到 CUAI 注册或登录，可填写他提供的普通资料。邮箱验证码、图形验证码和 MFA 由本人完成。
-2. 读 [授权与同步](references/sync-api.md) 获取私有会话交接方式。在目标主机调用 `scripts/sync.py connect --target /absolute/path/cuai-relay --session-file /private/session.json`。手工安装的站点增加 `--installation-name`，之后使用同一个名称。首次换取 CUAI 安装令牌，重复执行复用已有授权。
-3. 首次成功后，需持续同步且目标具备 systemd/root 权限时执行 `scripts/sync.py install-service --target /absolute/path/cuai-relay --interval 60`。已有监督程序可运行 `watch`。需要即时同步时运行 `once`。
-
-自动接入限于该账号可用、对其可见且受支持的 CUAI 号池。一池一 CUAI 模型 Key，保留本站展示倍率 D、独立销售系数 S、独立媒体费率和历史账单。确认完整快照后才下架，接口故障保留最近一次有效配置。
+1. 读 [部署说明](references/deployment.md) 检查应用版和来源。新站使用经离线审查且有独立 SHA-256 的精简下游 ZIP。已有站点先运行 `scripts/sync.py preflight --target /absolute/path/cuai-relay`，只有地址时使用 `--local-url` 做匿名探测。新接口未就绪时将 [主站配置](references/cuai-main.md) 交给维护者。
+2. 下游本人完成 CUAI 登录和验证。按 [授权与同步](references/sync-api.md) 换取本站安装令牌，再用 `scripts/sync.py catalog` 读取公开号池。请站主明确选择要接入的号池，默认空选。将选择保存在本站的 `cuai-relay-pools.json`，然后运行 `once` 或 `connect`。
+3. 新接入号池等站主在本站后台配置售价并手动启用。同步维护已选号池的连接、已授权模型名单和上下架，保留本站定价和历史记录。使用 `usage` 查询 CUAI 的逐笔实扣。需要后台轮询时，在首次成功后运行 `install-service`，或用已有监督程序运行 `watch`。
 
 ## 验收
 
-按实际结果汇报两端预检、登录授权、导入号池、周期任务和价卡。真实调用使用已授权的测试账号和额度，逐笔按 `request_id` 核对用量及 `actual_cost`。私有文件只报路径。账号密码、短期会话、安装令牌和模型 Key 只在授权流程和目标主机私有配置中使用。
+核实未选池没有建 Key、未开价的新池没有启用、已选池仅转发到 CUAI，以及 CUAI 更新目录时本站售价不变。既有站点的版本迁移见 [迁移说明](references/onboarding.md)。真实调用使用获授权的测试账号和额度。对凭据只报告私有文件位置。
