@@ -85,6 +85,48 @@ def run_deployment(target, *arguments):
         raise RuntimeError("Deployment did not start the containers")
 
 
+def verify_container_networks(target, marker, values):
+    container_ids = subprocess.check_output(
+        compose(target, marker) + ["ps", "-q", "relay", "egress"], text=True
+    ).split()
+    containers = json.loads(
+        subprocess.check_output(["docker", "inspect", *container_ids], text=True)
+    )
+    services = {
+        container["Config"]["Labels"]["com.docker.compose.service"]: container
+        for container in containers
+    }
+    relay = services["relay"]["NetworkSettings"]
+    egress = services["egress"]["NetworkSettings"]
+    network_ids = {
+        network["NetworkID"]
+        for service in (relay, egress)
+        for network in service["Networks"].values()
+    }
+    networks = json.loads(
+        subprocess.check_output(["docker", "network", "inspect", *network_ids], text=True)
+    )
+    internal = {network["Id"]: network["Internal"] for network in networks}
+    if not all(internal[network["NetworkID"]] for network in relay["Networks"].values()):
+        raise RuntimeError("Application container has an external network")
+    if not any(
+        not internal[network["NetworkID"]]
+        for network in egress["Networks"].values()
+    ):
+        raise RuntimeError("Ingress container has no external network")
+    if any(relay["Ports"].values()):
+        raise RuntimeError("Application container directly publishes a host port")
+    published = egress["Ports"].get("8080/tcp") or []
+    expected_binding = {"HostIp": values["BIND_HOST"], "HostPort": values["PORT"]}
+    if expected_binding not in published:
+        raise RuntimeError("Ingress container did not publish the configured host port")
+    return {
+        "ingress_service": "egress",
+        "published_port": values["PORT"],
+        "application_internal_network_only": True,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -112,6 +154,10 @@ def main():
         marker, values = installed(target, arguments.sha256)
         base = base_url(values)
         checks.append("compose_build_start_and_health")
+        network_checks = verify_container_networks(target, marker, values)
+        checks.extend(
+            ("host_port_published_by_egress", "application_internal_network_only")
+        )
         if (target / ".env").stat().st_mode & 0o777 != 0o600:
             raise RuntimeError("Private environment file permissions differ")
         checks.append("private_environment_permissions")
@@ -225,6 +271,7 @@ def main():
         receipt = {
             "archive_sha256": arguments.sha256,
             "checks": checks,
+            "network_checks": network_checks,
             "passed": True,
             "real_model_call_verified": False,
         }
