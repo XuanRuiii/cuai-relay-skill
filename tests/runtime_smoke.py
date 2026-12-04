@@ -58,7 +58,7 @@ def run_deployment(target, *arguments):
     )
     if result.returncode:
         raise RuntimeError("Docker deployment failed")
-    result = json.loads(result.stdout)
+    result = json.loads(result.stdout.splitlines()[-1])
     if not result["containers_started"]:
         raise RuntimeError("Deployment did not start the containers")
 
@@ -93,6 +93,10 @@ def main():
         if (target / ".env").stat().st_mode & 0o777 != 0o600:
             raise RuntimeError("Private environment file permissions differ")
         checks.append("private_environment_permissions")
+        status, body = request(base, "GET", "/")
+        if status != 200 or b"<html" not in body.lower():
+            raise RuntimeError("Embedded customer console is unavailable")
+        checks.append("embedded_customer_console")
         status, body = request(base, "GET", "/native/admin/dashboard")
         if status != 200 or b"<html" not in body.lower():
             raise RuntimeError("Embedded native dashboard is unavailable")
