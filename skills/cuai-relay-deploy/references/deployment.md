@@ -39,7 +39,7 @@ ssh -L 8080:127.0.0.1:8080 user@server
 
 构建需要镜像仓库和 Alpine 软件源。预编译程序运行于 Linux amd64。外部支付、验证码服务、对象存储及其他供应商的 OAuth 不在默认容器出口范围内。上线前验证建库、站点健康和 `/api/v2/relay/status`，以本站管理员身份确认 CUAI 专用运行模式，并验收账号创建和网络转发对其他模型目的地的拒绝。
 
-手工部署的本站也可以直接同步。将 `--target` 指向包含私有 `.env` 的安装目录，配置 `ADMIN_EMAIL`、`ADMIN_PASSWORD` 和 `BIND_HOST`、`PORT`。提供 `CUAI_LOCAL_URL` 时可以省略后两项。管理登录地址使用 HTTPS，或使用本机回环 HTTP。本站管理员的无人值守登录若要求 MFA，当前脚本会明确报错。启用定制控制台密码登录时，本站另需配置实际的浏览器来源。
+手工部署的本站也可以直接同步。将 `--target` 指向包含私有 `.env` 的安装目录，配置 `ADMIN_EMAIL`、`ADMIN_PASSWORD` 和 `BIND_HOST`、`PORT`。提供 `CUAI_LOCAL_URL` 时可以省略后两项。管理登录地址使用 HTTPS，或使用本机回环 HTTP。本站管理员启用 MFA 后，先由本人运行 `sync.py local-login` 完成二次验证，或用 `--local-session-file` 导入本人 `0600` 原生会话文件。后台同步随后使用可轮换的原生会话。具体配置见 [授权与同步](sync-api.md)。
 
 ## 发布方制品审查
 
