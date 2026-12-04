@@ -24,9 +24,9 @@ MARKER = ".cuai-install.json"
 RELEASE_DOWNLOAD = "https://github.com/XuanRuiii/cuai-relay-skill/releases/download"
 # The release maintainer sets (tag, asset filename, SHA-256) after artifact review.
 OFFICIAL_RUNTIME = (
-    "v1.1.0",
-    "cuai-relay-2.1.0-linux-amd64.zip",
-    "1a9d194d8c38a5f6fd6158ed55cdc94e505c04c1f6cbe11863a923003b6920eb",
+    "v1.2.0",
+    "cuai-relay-2.2.0-linux-amd64.zip",
+    "f53bf01a8a07fc4197eb287a756affd11b78d7e2bb98561a146ccd4f48536493",
 )
 RUNTIME_MAX_BYTES = 512 * 1024 * 1024
 DEPLOY_ENV = ("ADMIN_EMAIL", "ADMIN_PASSWORD", "POSTGRES_PASSWORD", "JWT_SECRET",
