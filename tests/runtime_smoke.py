@@ -57,7 +57,29 @@ def run_deployment(target, *arguments):
         stderr=subprocess.PIPE,
     )
     if result.returncode:
-        raise RuntimeError("Docker deployment failed")
+        diagnostics = [result.stderr, "\n".join(result.stdout.splitlines()[-30:])]
+        if (target / ".cuai-install.json").is_file():
+            marker, values = installed(target)
+            logs = subprocess.run(
+                compose(target, marker) + ["logs", "--no-color", "--tail", "80"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            diagnostics.append(logs.stdout)
+            message = "\n".join(diagnostics)
+            for key in (
+                "ADMIN_PASSWORD",
+                "POSTGRES_PASSWORD",
+                "JWT_SECRET",
+                "TOTP_ENCRYPTION_KEY",
+            ):
+                message = message.replace(values[key], "[redacted]")
+        else:
+            message = "\n".join(diagnostics)
+        raise RuntimeError(
+            f"Docker deployment failed with exit {result.returncode}\n{message}"
+        )
     result = json.loads(result.stdout.splitlines()[-1])
     if not result["containers_started"]:
         raise RuntimeError("Deployment did not start the containers")
@@ -125,7 +147,7 @@ def main():
         if api(base, "GET", "/api/v2/relay/status", token) != {"cuai_only": True}:
             raise RuntimeError("Runtime is missing its CUAI-only policy")
         checks.append("authenticated_cuai_only_policy")
-        status, _ = request(
+        status, body = request(
             base,
             "POST",
             "/api/v1/admin/accounts",
@@ -143,9 +165,41 @@ def main():
                 "concurrency": 1,
             },
         )
-        if status not in (400, 403):
+        if status != 500 or json.loads(body) != {
+            "code": 500,
+            "message": "internal error",
+        }:
             raise RuntimeError("Runtime did not reject a non-CUAI model account")
+        rejected = api(
+            base,
+            "GET",
+            "/api/v1/admin/accounts?search=runtime-smoke-disallowed",
+            token,
+        )
+        if rejected["total"] != 0:
+            raise RuntimeError("Rejected model destination was persisted")
         checks.append("foreign_model_destination_rejected")
+        permitted = api(
+            base,
+            "POST",
+            "/api/v1/admin/accounts",
+            token,
+            {
+                "name": "runtime-smoke-permitted",
+                "platform": "openai",
+                "type": "apikey",
+                "credentials": {
+                    "api_key": "synthetic-runtime-smoke",
+                    "base_url": "https://cuai.de5.net",
+                },
+                "group_ids": [],
+                "priority": 1,
+                "concurrency": 1,
+            },
+        )
+        if permitted["id"] <= 0:
+            raise RuntimeError("CUAI model account was not created")
+        checks.append("cuai_model_destination_permitted")
         first_environment = (target / ".env").read_bytes()
         run_deployment(target)
         if (target / ".env").read_bytes() != first_environment:
