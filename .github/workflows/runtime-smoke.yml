@@ -23,8 +23,13 @@ jobs:
   docker-runtime:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # GitHub exposes draft releases only to identities with repository push access.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify skill regression tests
         run: python3 -m unittest discover -s tests -q
       - name: Download the reviewed draft asset
