@@ -27,16 +27,39 @@ def model_key(gid=POOL, value=MODEL_KEY):
     return {"group_id": gid, "key": value, "status": "active", "expires_at": None}
 
 
+def reference_prices(snapshot):
+    return {"schema_version": 2, "complete": True, "user_id": snapshot["user_id"],
+            "catalog_revision": snapshot["revision"], "revision": "price-1", "groups": [
+                {"id": group["id"], "models": [{"name": model["name"], "reference_price": None}
+                                             for model in group["models"]]}
+                for group in snapshot["groups"]]}
+
+
 class LocalAPI:
     def __init__(self):
         self.groups = []
         self.accounts = []
         self.writes = []
+        self.tick = 0
+
+    def touch(self, group):
+        self.tick += 1
+        moment = dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=self.tick)
+        group["updated_at"] = moment.isoformat()
 
     def all(self, path):
         return copy.deepcopy(self.groups if path.endswith("groups") else self.accounts)
 
     def call(self, method, path, payload=None, idem=None):
+        if method == "PATCH" and path == sync.LOCAL_ROUTING_ROUTE:
+            self.writes.append((method, path, copy.deepcopy(payload)))
+            group = next(item for item in self.groups if item["id"] == payload["group_id"])
+            if payload["expected_updated_at"] != group["updated_at"]:
+                raise RuntimeError("PATCH group-routing: HTTP 409")
+            group.update({key: copy.deepcopy(value) for key, value in payload.items()
+                          if key in {"status", "model_allowlist"}})
+            self.touch(group)
+            return {"updated_at": group["updated_at"]}
         is_group = "/groups" in path
         objects = self.groups if is_group else self.accounts
         if method == "GET":
@@ -46,6 +69,7 @@ class LocalAPI:
         if method == "POST":
             item = copy.deepcopy(payload)
             item.update(id=len(objects) + 1, status="active")
+            self.touch(item)
             if not is_group:
                 group = next(group for group in self.groups if group["id"] == item["group_ids"][0])
                 assert group["model_allowlist"]["enabled"]
@@ -58,6 +82,7 @@ class LocalAPI:
             record_id = int(path.rsplit("/", 1)[1])
             item = next(o for o in objects if o["id"] == record_id)
             item.update(copy.deepcopy(payload))
+            self.touch(item)
             return copy.deepcopy(item)
         raise AssertionError((method, path))
 
@@ -102,15 +127,18 @@ class SyncTests(unittest.TestCase):
         self.select(POOL)
 
     def select(self, *ids):
-        (self.target / sync.SELECTION).write_text(json.dumps({"enabled": list(ids)}))
+        (self.target / sync.SELECTION).write_text(json.dumps({
+            "enabled": list(ids), "price_modes": {gid: "manual" for gid in ids},
+        }))
 
     def authorize_fixture(self):
         (self.target / sync.AUTHORIZATION).write_text(json.dumps({"token": SYNC_TOKEN}))
 
     def run_sync(self):
-        state, selected, sources = sync.prepare_snapshot(self.target, self.snapshot)
+        state, selected, sources, modes = sync.prepare_snapshot(self.target, self.snapshot)
         keys = sync.active_keys(self.keys, state["user_id"], sources, self.at) if sources else {}
-        return sync.import_snapshot(self.target, self.snapshot, self.local, self.at, state, selected, sources, keys)
+        return sync.import_snapshot(self.target, self.snapshot, reference_prices(self.snapshot),
+                                    self.local, self.at, state, selected, sources, keys, modes)
 
     def activate_locally(self):
         group = self.local.groups[0]
@@ -169,9 +197,14 @@ class SyncTests(unittest.TestCase):
         self.target.joinpath(".env").write_text("ADMIN_EMAIL=admin@example.invalid\nADMIN_PASSWORD=fixture\n")
         with patch.dict(sync.os.environ, {"CUAI_LOCAL_URL": "http://127.0.0.1:8080"}), \
                 patch.object(sync, "Client") as client:
-            client.return_value.call.side_effect = [{"access_token": "fixture"}, {"required": False}]
+            client.return_value.call.side_effect = [
+                {"access_token": "fixture", "refresh_token": "refresh", "expires_in": 3600,
+                 "user": {"email": "admin@example.invalid", "role": "admin"}},
+                {"required": False},
+            ]
             self.assertIs(sync.local_client(self.target), client.return_value)
-            client.assert_called_once_with("http://127.0.0.1:8080")
+            self.assertEqual([call.args for call in client.call_args_list],
+                             [("http://127.0.0.1:8080",), ("http://127.0.0.1:8080",)])
 
     def test_authorize_accepts_private_browser_session_for_existing_site(self):
         private = self.target / "session.json"
@@ -221,10 +254,12 @@ class SyncTests(unittest.TestCase):
         self.authorize_fixture()
         (self.target / sync.SELECTION).unlink()
         remote = Mock()
-        remote.call.return_value = self.snapshot
+        remote.call.side_effect = [self.snapshot, reference_prices(self.snapshot)]
         with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client", return_value=self.local):
             result = sync.synchronize(self.target)
-        remote.call.assert_called_once_with("GET", "/api/v2/relay/catalog")
+        self.assertEqual([call.args for call in remote.call.call_args_list], [
+            ("GET", sync.CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE),
+        ])
         self.assertEqual(result["selected_groups"], [])
         self.assertEqual(self.local.writes, [])
         self.initialize_public_catalog.assert_not_called()
@@ -233,7 +268,7 @@ class SyncTests(unittest.TestCase):
         self.authorize_fixture()
         self.snapshot["groups"].append(public_pool(SECOND))
         remote = Mock()
-        remote.call.side_effect = [self.snapshot, self.keys]
+        remote.call.side_effect = [self.snapshot, reference_prices(self.snapshot), self.keys]
         with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client", return_value=self.local):
             result = sync.synchronize(self.target)
         remote.call.assert_called_with("POST", "/api/v2/relay/keys/reconcile", {"group_ids": [POOL]})
@@ -396,6 +431,75 @@ class SyncTests(unittest.TestCase):
         self.select(POOL)
         self.run_sync()
         self.assertEqual((group["status"], account["status"]), ("inactive", "inactive"))
+
+    def test_manual_toggle_after_automatic_stop_clears_restore_authority(self):
+        self.run_sync()
+        group = self.activate_locally()
+        self.run_sync()
+        self.select()
+        self.run_sync()
+        route = f"/api/v1/admin/groups/{group['id']}"
+        self.local.call("PUT", route, {"status": "active"})
+        self.local.call("PUT", route, {"status": "inactive"})
+        self.select(POOL)
+        self.run_sync()
+        self.assertEqual(group["status"], "inactive")
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertNotIn("group_disabled_at", state["groups"][POOL])
+
+    def test_manually_disabled_connection_is_not_restored_after_reselection(self):
+        self.run_sync()
+        group = self.activate_locally()
+        self.run_sync()
+        account = self.local.accounts[0]
+        self.select()
+        self.run_sync()
+        path = f"/api/v1/admin/accounts/{account['id']}"
+        self.local.call("PUT", path, {"status": "active"})
+        self.local.call("PUT", path, {"status": "inactive"})
+        self.select(POOL)
+        result = self.run_sync()
+        self.assertEqual((group["status"], account["status"]), ("inactive", "inactive"))
+        self.assertEqual(result["waiting_for_local_activation"], [POOL])
+
+    def test_deselection_stops_local_pool_even_when_cuai_is_unavailable(self):
+        self.run_sync()
+        group = self.activate_locally()
+        self.run_sync()
+        previous = json.loads((self.target / sync.STATE).read_text())["last_success"]
+        self.select()
+        remote = Mock()
+        remote.call.side_effect = RuntimeError("GET catalog: HTTP 503")
+        with patch.object(sync, "relay_client", return_value=remote):
+            with self.assertRaisesRegex(RuntimeError, "503"):
+                sync.synchronize(self.target, self.local)
+        self.assertEqual(group["status"], "inactive")
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertEqual(state["last_success"], previous)
+        self.assertEqual(state["groups"][POOL]["group_disabled_at"], group["updated_at"])
+
+    def test_deselection_does_not_stop_a_connection_reassigned_to_another_pool(self):
+        self.snapshot["groups"].append(public_pool(SECOND))
+        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
+        self.select(POOL, SECOND)
+        self.run_sync()
+        group = self.activate_locally()
+        second = self.local.groups[1]
+        second.update(status="active", model_pricing=copy.deepcopy(group["model_pricing"]))
+        self.run_sync()
+        account = self.local.accounts[0]
+        another = self.local.call("POST", "/api/v1/admin/groups",
+                                  {"name": "local", "platform": "openai"})
+        self.local.call("PUT", f"/api/v1/admin/accounts/{account['id']}", {"group_ids": [another["id"]]})
+        self.select()
+        with self.assertRaisesRegex(ValueError, "绑定发生变更"):
+            self.run_sync()
+        self.assertEqual(group["status"], "inactive")
+        self.assertEqual(account["status"], "active")
+        self.assertEqual(self.local.groups[-1]["status"], "active")
+        self.assertEqual(second["status"], "inactive")
+        self.assertEqual(self.local.accounts[1]["status"], "inactive")
 
     def test_removed_eligible_model_stops_group_and_preserves_prices(self):
         self.run_sync()

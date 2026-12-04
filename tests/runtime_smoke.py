@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the reviewed archive with a real, disposable Docker Compose stack."""
 import argparse
+import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -12,6 +14,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills/cuai-relay-deploy/script
 sys.path.insert(0, str(SCRIPTS))
 
 from deploy import base_url, compose, installed, read_env
+from sync import Client, LOCAL_ROUTING_ROUTE, apply_reference_prices, initialize_public_catalog, update_group_routing
 
 
 def request(base, method, path, token=None, payload=None):
@@ -40,6 +43,150 @@ def api(base, method, path, token=None, payload=None):
     if status != 200 or result.get("code") != 0:
         raise RuntimeError(f"{method} {path} failed with HTTP {status}")
     return result["data"]
+
+
+def pricing_api(base, method, token, payload=None):
+    path = "/api/v1/admin/relay/group-pricing"
+    status, raw = request(base, method, path, token, payload)
+    result = json.loads(raw)
+    if status != 200 or result.get("success") is not True:
+        raise RuntimeError(f"Native reference pricing {method} failed with HTTP {status}")
+    return result["data"]
+
+
+def verify_reference_pricing(target, base, token):
+    path = "/api/v1/admin/relay/group-pricing"
+    for method in ("GET", "PATCH"):
+        status, _ = request(base, method, path, payload={} if method == "PATCH" else None)
+        if status != 401:
+            raise RuntimeError("Reference pricing accepted an anonymous request")
+    public = {
+        "platform": "openai", "models": ["runtime-price-model"], "billing_mode": "token",
+        "input_price": 2e-6, "output_price": 6e-6, "intervals": [],
+    }
+    prior = {**public, "input_price": 1e-6, "output_price": 3e-6, "cache_read_price": .4e-6}
+    group = api(base, "POST", "/api/v1/admin/groups", token, {
+        "name": "runtime-price-pool", "description": "retained description",
+        "platform": "openai", "rate_multiplier": 1.8, "is_exclusive": True,
+        "subscription_type": "standard", "long_context_pricing_enabled": False,
+        "model_pricing": [prior],
+        "model_allowlist": {"enabled": True, "models": ["runtime-price-model"]},
+    })
+    group = api(base, "PUT", f"/api/v1/admin/groups/{group['id']}", token, {"status": "inactive"})
+    groups = api(base, "GET", "/api/v1/admin/groups?page=1&page_size=1000", token)["items"]
+    initialize_public_catalog(target, {row["id"]: row for row in groups}, {
+        group["id"]: {"name": "Runtime reference pool", "platform": "openai",
+                      "models": [{"name": "runtime-price-model"}]},
+    })
+    marker, _ = installed(target)
+    fixture = json.dumps({"runtime-price-pool": {
+        "basis_ratio": 1.7, "cost_ratio": .75, "operator_note": "retained",
+    }})
+    sql = (
+        "INSERT INTO settings(key,value,updated_at) VALUES "
+        "('service_group_setting.pricing','" + fixture + "',now()) "
+        "ON CONFLICT(key) DO UPDATE SET value="
+        "(settings.value::jsonb || EXCLUDED.value::jsonb)::text,updated_at=now();"
+    )
+    subprocess.run(
+        compose(target, marker) + [
+            "exec", "-T", "postgres", "sh", "-ec",
+            'exec psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+        ],
+        input=sql, text=True, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    current = next(row for row in pricing_api(base, "GET", token)["groups"]
+                   if row["native_id"] == group["id"])
+    native = {**public, "cache_read_price": .4e-6}
+    change = {
+        "group": current["id"], "expected_version": current["version"],
+        "expected_updated_at": current["updated_at"], "model_pricing": [native],
+        "public_price_cards": [public], "long_context_pricing_enabled": True,
+    }
+    pricing_api(base, "PATCH", token, change)
+    saved = api(base, "GET", f"/api/v1/admin/groups/{group['id']}", token)
+    if (saved["rate_multiplier"] != 1.8 or saved["status"] != "inactive"
+            or saved["description"] != "retained description"
+            or saved["long_context_pricing_enabled"] is not True):
+        raise RuntimeError("Reference synchronization changed the owner's group settings")
+    if (saved["model_pricing"][0]["input_price"] != 2e-6
+            or saved["model_pricing"][0]["cache_read_price"] != .4e-6):
+        raise RuntimeError("Reference synchronization lost a local unpublished dimension")
+    updated = next(row for row in pricing_api(base, "GET", token)["groups"]
+                   if row["native_id"] == group["id"])
+    exposed = updated["pricing"]["public_price_cards"][0]
+    if (updated["pricing"]["basis_ratio"] != 1.7 or updated["pricing"]["cost_ratio"] != .75):
+        raise RuntimeError("Reference synchronization changed display or procurement multipliers")
+    if exposed["input_price"] != 2e-6 or exposed.get("cache_read_price") is not None:
+        raise RuntimeError("Public reference cards contain a local unpublished price")
+    status, _ = request(base, "PATCH", path, token, change)
+    if status != 409:
+        raise RuntimeError("Reference pricing accepted a stale snapshot")
+
+    # Two writers use the same real PostgreSQL snapshot. Exactly one may commit.
+    changes = []
+    for amount in (4e-6, 5e-6):
+        contender = copy.deepcopy(change)
+        contender["expected_version"] = updated["version"]
+        contender["expected_updated_at"] = updated["updated_at"]
+        contender["model_pricing"][0]["input_price"] = amount
+        contender["public_price_cards"][0]["input_price"] = amount
+        changes.append(contender)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda payload: request(base, "PATCH", path, token, payload)[0], changes))
+    if sorted(results) != [200, 409]:
+        raise RuntimeError(f"Concurrent reference writes returned {sorted(results)}")
+    final = api(base, "GET", f"/api/v1/admin/groups/{group['id']}", token)
+    if final["rate_multiplier"] != 1.8 or final["status"] != "inactive":
+        raise RuntimeError("Concurrent reference writes changed the owner settings")
+
+    # A native admin edit after a read must also invalidate the import snapshot.
+    stale = next(row for row in pricing_api(base, "GET", token)["groups"]
+                 if row["native_id"] == group["id"])
+    api(base, "PUT", f"/api/v1/admin/groups/{group['id']}", token, {"rate_multiplier": 2.1})
+    change["expected_version"], change["expected_updated_at"] = stale["version"], stale["updated_at"]
+    owner_edit_status, _ = request(base, "PATCH", path, token, change)
+    if owner_edit_status != 409:
+        raise RuntimeError("Reference import overwrote a native administrator edit")
+    latest = api(base, "GET", f"/api/v1/admin/groups/{group['id']}", token)
+    local = Client(base, token)
+    latest, changed = apply_reference_prices(
+        local, latest,
+        {"platform": "openai"},
+        {"models": [{"name": "runtime-price-model", "reference_price": {
+            "currency": "USD", "billing_mode": "token", "price_unit": "million_tokens",
+            "token_tiers": [{"name": "standard", "input_price": 8.0, "output_price": 12.0}],
+        }}]},
+    )
+    if not changed or latest["rate_multiplier"] != 2.1:
+        raise RuntimeError("Skill reference synchronization did not preserve the native owner rate")
+    if latest["model_pricing"][0]["input_price"] != 8e-6:
+        raise RuntimeError("Skill did not install the final public unit price")
+
+    routing = {"status": "active", "model_allowlist": {"enabled": True, "models": ["runtime-price-model"]}}
+    status, _ = request(base, "PATCH", LOCAL_ROUTING_ROUTE, payload={})
+    if status != 401:
+        raise RuntimeError("Managed routing accepted an anonymous request")
+    current = api(base, "PUT", f"/api/v1/admin/groups/{group['id']}", token, {"rate_multiplier": 2.4})
+    status, _ = request(base, "PATCH", LOCAL_ROUTING_ROUTE, token, {
+        "group_id": latest["id"], "expected_updated_at": latest["updated_at"], **routing,
+    })
+    if status != 409:
+        raise RuntimeError("Managed routing accepted a stale snapshot")
+    routed = update_group_routing(local, current, routing)
+    if (routed["status"] != "active" or routed["model_allowlist"] != routing["model_allowlist"]
+            or routed["rate_multiplier"] != 2.4 or routed["model_pricing"][0]["input_price"] != 8e-6):
+        raise RuntimeError("Managed routing did not preserve administrator pricing")
+    return {
+        "database": "real PostgreSQL", "anonymous_denied": True,
+        "native_jwt_verified": True, "public_native_cards_verified": True,
+        "unpublished_cache_preserved": True, "owner_settings_preserved": True,
+        "stale_snapshot_status": 409, "concurrent_statuses": sorted(results),
+        "native_admin_edit_status": owner_edit_status,
+        "skill_reference_sync_verified": True,
+        "managed_routing_stale_status": status,
+        "managed_routing_preserved_pricing": True,
+    }
 
 
 def run_deployment(target, *arguments):
@@ -193,6 +340,8 @@ def main():
         if api(base, "GET", "/api/v2/relay/status", token) != {"cuai_only": True}:
             raise RuntimeError("Runtime is missing its CUAI-only policy")
         checks.append("authenticated_cuai_only_policy")
+        reference_pricing = verify_reference_pricing(target, base, token)
+        checks.append("reference_pricing_native_jwt_postgres_cas")
         status, body = request(
             base,
             "POST",
@@ -272,6 +421,7 @@ def main():
             "archive_sha256": arguments.sha256,
             "checks": checks,
             "network_checks": network_checks,
+            "reference_pricing": reference_pricing,
             "passed": True,
             "real_model_call_verified": False,
         }
