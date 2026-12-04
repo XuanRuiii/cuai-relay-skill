@@ -2,10 +2,10 @@
 
 下游站主从 CUAI 已授权的公开号池中自选接入，在本站独立定价。Skill 使用 CUAI 签发的安装令牌读取公开目录和实扣，并为已选号池创建或复用 CUAI 模型 Key。下游模型连接使用 CUAI 公开网关。
 
-**正式版 `v1.1.0` 绑定 CUAI 专用运行包 `2.1.0`。** 一条部署命令完成下载、SHA-256 校验和 Docker 启动，再由站主本人授权并选号池。
+**正式版 `v1.2.0` 绑定 CUAI 专用运行包 `2.2.0`。** 一条部署命令完成下载、SHA-256 校验和 Docker 启动，再由站主本人授权并选号池。
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.2.0 --agent codex --scope user
 ```
 
 接入方式见 [Skill 入口](skills/cuai-relay-deploy/SKILL.md)，主站与下游运行版要求见 [CUAI 主站配置](skills/cuai-relay-deploy/references/cuai-main.md)。已经安装旧预览的站点见 [迁移说明](skills/cuai-relay-deploy/references/onboarding.md)。
