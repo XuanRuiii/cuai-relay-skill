@@ -194,7 +194,7 @@ def contract_timestamp(value):
 
 def public_label(value):
     if (not isinstance(value, str) or not value.strip() or len(value) > 255
-            or not value.isprintable() or "//" in value or "@" in value or HOST_TEXT.search(value)):
+            or not value.isprintable()):
         raise ValueError("CUAI 目录包含无效的公开名称。")
     return value
 
@@ -221,7 +221,8 @@ def checked_catalog(snapshot):
             if not isinstance(model, dict) or model.keys() != {"name"}:
                 raise ValueError("CUAI v2 目录只应提供公开模型名。")
             name = public_label(model["name"])
-            if not MODEL_NAME.fullmatch(name) or name.lower() in names:
+            if (not MODEL_NAME.fullmatch(name) or HOST_TEXT.search(name)
+                    or "//" in name or "@" in name or name.lower() in names):
                 raise ValueError("CUAI v2 目录的模型名无效或重复。")
             names.add(name.lower())
     return snapshot

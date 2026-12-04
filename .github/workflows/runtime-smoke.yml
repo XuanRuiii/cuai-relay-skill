@@ -1,0 +1,66 @@
+name: Verify reviewed runtime archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Draft release containing the reviewed archive
+        required: true
+        type: string
+      archive_name:
+        description: Reviewed ZIP asset filename
+        required: true
+        type: string
+      sha256:
+        description: Reviewed archive SHA-256
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  docker-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify skill regression tests
+        run: python3 -m unittest discover -s tests -q
+      - name: Download the reviewed draft asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          for key, pattern in (
+              ("RELEASE_TAG", r"v[0-9A-Za-z.-]+"),
+              ("ARCHIVE_NAME", r"cuai-relay-[0-9A-Za-z.-]+\.zip"),
+              ("EXPECTED_SHA256", r"[0-9a-f]{64}"),
+          ):
+              if not re.fullmatch(pattern, os.environ[key]):
+                  raise SystemExit("Invalid reviewed artifact identity")
+          PY
+          mkdir "$RUNNER_TEMP/reviewed-runtime"
+          gh release download "$RELEASE_TAG" --pattern "$ARCHIVE_NAME" --dir "$RUNNER_TEMP/reviewed-runtime"
+      - name: Verify real Docker lifecycle
+        env:
+          ARCHIVE_NAME: ${{ inputs.archive_name }}
+          EXPECTED_SHA256: ${{ inputs.sha256 }}
+        run: |
+          python3 tests/runtime_smoke.py \
+            --archive "$RUNNER_TEMP/reviewed-runtime/$ARCHIVE_NAME" \
+            --sha256 "$EXPECTED_SHA256" \
+            --target "$RUNNER_TEMP/cuai-runtime-smoke" \
+            --receipt "$RUNNER_TEMP/runtime-smoke-receipt.json"
+      - name: Save non-secret verification receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-smoke-receipt
+          path: ${{ runner.temp }}/runtime-smoke-receipt.json
+          if-no-files-found: error

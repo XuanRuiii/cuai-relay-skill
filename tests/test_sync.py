@@ -281,6 +281,42 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.local.writes, [])
         self.assertEqual(len(self.local.accounts), 1)
 
+    def test_domain_like_public_pool_name_is_preserved(self):
+        name = "plus.team.高缓降智"
+        self.snapshot["groups"][0]["name"] = name
+
+        self.run_sync()
+
+        self.assertEqual(self.local.groups[0]["description"], name)
+        _, _, managed = self.initialize_public_catalog.call_args.args
+        self.assertEqual(managed[self.local.groups[0]["id"]]["name"], name)
+        self.activate_locally()
+        self.run_sync()
+        self.assertEqual(self.local.groups[0]["description"], name)
+        _, _, managed = self.initialize_public_catalog.call_args.args
+        self.assertEqual(managed[self.local.groups[0]["id"]]["name"], name)
+
+    def test_invalid_public_pool_labels_fail_before_writes(self):
+        for name in (None, "", " ", "pool\nname", "pool\x00name", "x" * 256):
+            with self.subTest(name=name):
+                self.snapshot["groups"][0]["name"] = name
+                with self.assertRaises(ValueError):
+                    self.run_sync()
+        self.assertEqual(self.local.writes, [])
+
+    def test_private_fields_in_public_pool_fail_before_import(self):
+        for field in ("supplier_url", "api_key", "pricing"):
+            with self.subTest(field=field):
+                pool = public_pool()
+                pool.update(name="plus.team.高缓降智")
+                pool[field] = PRIVATE_FIXTURE_URL
+                self.snapshot["groups"] = [pool]
+                with self.assertRaises(ValueError) as error:
+                    self.run_sync()
+                self.assertNotIn(PRIVATE_FIXTURE_URL, str(error.exception))
+        self.assertEqual(self.local.writes, [])
+        self.initialize_public_catalog.assert_not_called()
+
     def test_prepares_identity_for_previously_managed_deselected_pool_without_listing_it(self):
         self.run_sync()
         first_group_id = self.local.groups[0]["id"]
