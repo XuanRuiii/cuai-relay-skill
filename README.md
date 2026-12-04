@@ -2,17 +2,17 @@
 
 下游站主从 CUAI 已授权的公开号池中自选接入，在本站独立定价。Skill 使用 CUAI 签发的安装令牌读取公开目录和实扣，并为已选号池创建或复用 CUAI 模型 Key。下游模型连接使用 CUAI 公开网关。
 
-**最近打标签的版本 `v1.1.0-rc4` 是 Skill 源码预览。** 当前源码新增一键部署与接入入口。自动部署要等维护者审查并绑定下游运行包，实际接入要等 CUAI 主站启用 v2。当前两项均待就绪。
+**正式版 `v1.1.0` 绑定 CUAI 专用运行包 `2.1.0`。** 一条部署命令完成下载、SHA-256 校验和 Docker 启动，再由站主本人授权并选号池。
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0-rc4 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.1.0 --agent codex --scope user
 ```
 
 接入方式见 [Skill 入口](skills/cuai-relay-deploy/SKILL.md)，主站与下游运行版要求见 [CUAI 主站配置](skills/cuai-relay-deploy/references/cuai-main.md)。已经安装旧预览的站点见 [迁移说明](skills/cuai-relay-deploy/references/onboarding.md)。
 
 ## 一键部署与接入
 
-正式运行包绑定且主站 v2 开放后，在部署主机用包含 `setup` 的版本运行下面一条命令。将 `<skill-dir>` 换成 Skill 的安装目录。
+在部署主机运行下面一条命令。将 `<skill-dir>` 换成 Skill 的安装目录。
 
 ```sh
 python3 <skill-dir>/scripts/deploy.py setup \
@@ -26,6 +26,10 @@ python3 <skill-dir>/scripts/deploy.py setup \
 1. 本人登录 CUAI 并授权给自己的下游。查看自己能用的公开号池。
 2. 明确选择接入项。默认空选，只有选中且仍获授权的号池才请求模型 Key。
 3. 在本站为新池配置售价并启用。后续同步维护目录和连接，保留本站价格。需要核算采购支出时查询 CUAI 逐笔实扣。
+
+## 信息范围
+
+站主可查看 CUAI 公网地址、获授权的公开池名称与模型、本站专用凭据和逐笔实扣。公开名称沿用主站配置，包括可能提供来源线索的域名样式名称。站主也能根据用量与实扣估算自己的收费水平。供应商连接凭据和采购配置保存在 CUAI 主站。
 
 ## 部署前提
 

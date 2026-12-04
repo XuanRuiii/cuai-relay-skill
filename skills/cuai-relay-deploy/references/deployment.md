@@ -2,9 +2,9 @@
 
 ## 新站一键接入
 
-当前源码已有 `setup` 入口。自动下载要等维护者绑定经审查的 CUAI 专用 backend192 运行包，接入要等生产 CUAI v2 开放。当前两项均待就绪。
+正式版绑定 CUAI 专用运行包 `cuai-relay-2.1.0-linux-amd64.zip`，通过 CUAI v2 接口授权和同步。
 
-就绪后，在有 Python 3.9+、Linux amd64 Docker Engine 和 Compose 的部署主机运行以下命令。将 `<skill-dir>` 换成 Skill 的安装目录。
+在有 Python 3.9+、Linux amd64 Docker Engine 和 Compose 的部署主机运行以下命令。将 `<skill-dir>` 换成 Skill 的安装目录。
 
 ```sh
 python3 <skill-dir>/scripts/deploy.py setup \
@@ -22,7 +22,7 @@ python3 <skill-dir>/scripts/deploy.py setup \
 ```sh
 python3 <skill-dir>/scripts/deploy.py deploy \
   --target /opt/cuai-relay --admin-email owner@example.com \
-  --archive /private/cuai-relay-backend192.zip --sha256 EXPECTED_SHA256
+  --archive /private/cuai-relay-2.1.0-linux-amd64.zip --sha256 EXPECTED_SHA256
 ```
 
 哈希校验确认 ZIP 字节与预期值一致。换包升级、迁移和重置需要单独执行。`status` 检查当前项目。
@@ -47,7 +47,7 @@ ssh -L 8080:127.0.0.1:8080 user@server
 
 ```sh
 python3 <skill-dir>/scripts/audit_archive.py \
-  --archive /private/cuai-relay-backend192.zip --private-host-file /private/supplier-hosts.txt
+  --archive /private/cuai-relay-2.1.0-linux-amd64.zip --private-host-file /private/supplier-hosts.txt
 ```
 
 清单每行一个已知主机名。内嵌压缩数据先独立解包检查。通过验收后，将发布标签、ZIP 文件名和独立核对的 SHA-256 固定到 Skill。
