@@ -1,6 +1,6 @@
 ---
 name: cuai-relay-deploy
-description: 一键部署或接入使用 CUAI 公网 v2 接口的下游中转站。站主自选获授权的公开号池、独立定价、查询 CUAI 实扣。用于新站部署、号池同步或接入排故。
+description: 部署或接入 CUAI 下游中转站，通过站主账号自动建 API Key，持续同步授权号池、模型和参考价，保留下游自主定价与启停。用于新站部署、自动同步或接入排故。
 license: MIT
 ---
 
@@ -11,10 +11,10 @@ license: MIT
 ## 接入流程
 
 1. 新站先读 [部署说明](references/deployment.md)，在部署主机运行 `scripts/deploy.py setup --target /absolute/path/cuai-relay --admin-email owner@example.com`。脚本下载并校验绑定的正式运行包后启动本站，可重复运行以继续接入。已有站点可用 `scripts/sync.py preflight --target /absolute/path/cuai-relay` 做匿名探测，只有地址时用 `--local-url`。主站接口异常时按 [主站配置](references/cuai-main.md) 排查。
-2. 站主确认本站管理员协议，在 CUAI 网页注册或登录并本人完成验证。`setup` 使用本人短期会话换取安装令牌，首次接入后显示公开号池。已有站点按 [授权与同步](references/sync-api.md) 完成同一流程。让站主确认要接入的号池，再把确认的 ID 写入本站的 `cuai-relay-pools.json` 并执行 `once`。新站默认空选。
-3. 同步为 Skill 部署的站点补齐已选号池的公开名称、模型目录和公开参考价。新建托管池默认跟随 CUAI 参考价，已有池默认保留手工价。站主通过 `price_modes` 选择 `follow_cuai_reference` 或 `manual`，并在本站后台设置自己的销售倍率、手动启用。跟随价已经包含 CUAI 展示倍率，本站销售倍率另行应用。同步保留站主倍率和其他已有公开配置。使用 `usage` 查询 CUAI 的逐笔实扣。
-4. 本站管理员启用 MFA 时，由本人在交互终端运行 `scripts/sync.py local-login --target /absolute/path/cuai-relay` 并输入验证码。非交互环境可用 `--local-session-file` 导入本人提供的 `0600` 原生会话文件。后台复用原生 refresh token，轮换后原子保存。首次成功后运行 `install-service`，或用已有监督程序运行 `watch`。
+2. 站主确认本站管理员协议，在 CUAI 网页注册或登录并本人完成验证。`setup` 使用本人短期会话完成账号授权，内部保存和复用同步凭据，不要求站主获取或填写授权编号。已有站点按 [授权与同步](references/sync-api.md) 接入。首次接入默认 `all_authorized`，每轮自动发现该账号当前有权使用的公开号池，并为每池创建或复用 CUAI API Key。已有 `enabled` 手选配置保留原范围；站主需要自动发现时才切换。
+3. 同步为站点配置 CUAI 连接，维护号池名称、模型目录并记录参考价变化。主站关闭或撤回权限时停用对应托管池；移除模型时从下游托管目录和路由移除。新池默认 `manual`，等待站主定价并手动启用。站主可按池选择 `follow_cuai_reference`；只有该模式才将参考价写入本站售价。跟随价已经包含 CUAI 展示倍率，本站销售倍率另行应用；同步保留本站倍率和手动停用。用 `usage` 查询 CUAI 逐笔实扣。
+4. `setup` 默认安装每 60 秒同步的 systemd 服务，需在部署主机以 root 运行。已有监督程序使用 `--no-auto-sync` 并持续运行 `watch`。本站管理员启用 MFA 时，由本人在交互终端运行 `scripts/sync.py local-login --target /absolute/path/cuai-relay` 并输入验证码。非交互环境可用 `--local-session-file` 导入本人提供的 `0600` 原生会话文件。后台复用原生 refresh token，轮换后原子保存。独立接入或更新脚本后运行 `install-service` 安装或更新同步服务。
 
 ## 验收
 
-核实未选池没有建 Key、新池等待站主启用、已选池仅转发到 CUAI、手工价保持、跟随价更新且本站倍率保持。检查 `unpublished_price_dimensions` 和 `unmapped_reference_models`，由站主核对未公开维度和无法自动映射的参考价。号池启用后，用本站测试客户创建 API Key，确认能选到本站公开号池。既有站点的版本迁移见 [迁移说明](references/onboarding.md)。真实调用使用获授权的测试账号和额度。对凭据只报告私有文件位置。
+核实后续新增池自动建 Key 和下游连接、排除池不接入、关池与删模型收敛、新池等待定价和启用、手工价及倍率保持、跟随价按模式更新。查看同步结果中的变更及待启用列表，检查 `unpublished_price_dimensions` 和 `unmapped_reference_models`。主站不可达或快照不完整时应明确报错，不得当成全量关池。号池启用后，用本站测试客户创建 API Key，确认能够选池调用。既有站点迁移见 [迁移说明](references/onboarding.md)。真实调用使用获授权的测试账号和额度。对凭据只报告私有文件位置。

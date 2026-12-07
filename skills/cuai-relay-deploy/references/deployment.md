@@ -13,7 +13,9 @@ python3 <skill-dir>/scripts/deploy.py setup \
 
 入口从 GitHub 下载固定版本运行包，核验 Skill 中固定的 SHA-256，再启动 Docker Compose 并检查本站健康。本站凭据保存在权限为 `0600` 的 `/opt/cuai-relay/.env`。管理员在本站 `/native/admin/dashboard` 确认协议，并在 CUAI 网页注册或登录，亲自完成验证码与 MFA。脚本通过终端私下读取本人的短期会话，也可用 `--session-file` 指定权限为 `0600` 的会话文件。终端输入默认是浏览器会话，原生会话可用 `--session-kind native`。 [会话格式](sync-api.md)
 
-首次接入若在等待管理员操作或主站接口，处理后重复运行同一条 `setup`。原 `.env`、Compose 项目和已有的安装授权会复用。接入完成后显示获授权的公开号池，新站默认空选。选号、本站定价和启用由站主完成。需要后台同步时，显式加 `--auto-sync`，由具备 root 权限且运行 systemd 的 Linux 主机安装 60 秒轮询。
+首次接入若在等待管理员操作或主站接口，处理后重复运行同一条 `setup`。原 `.env`、Compose 项目和账号授权会复用，不需要手填授权编号。新站默认持续发现账号下全部授权池，自动建 Key 并配置下游连接。新池等待站主在本站定价和启用。
+
+`setup` 默认安装每 60 秒轮询的 systemd 服务，需要在具备 root 权限、运行 systemd 的 Linux 主机执行。已有其他监督程序时加 `--no-auto-sync`，并由该程序持续运行 `sync.py watch --target /opt/cuai-relay`；单独执行 `once` 不会持续同步。更新 Skill 后重新运行 `sync.py install-service --target /opt/cuai-relay`，将新脚本复制到现有同步服务并重启该服务，模型转发服务不重启。
 
 ## 仅部署或使用本地运行包
 

@@ -170,7 +170,7 @@ def authorize(target, session_file, days, readonly=False, session_kind=None, ins
     save_private(target / AUTHORIZATION, {
         "id": auth["id"], "token": auth["token"], "expires_at": auth["expires_at"],
     })
-    return {"authorization_id": auth["id"], "expires_at": auth["expires_at"],
+    return {"authorized": True, "expires_at": auth["expires_at"],
             "private_file": str(target / AUTHORIZATION)}
 
 
@@ -235,9 +235,9 @@ def checked_catalog(snapshot):
                 raise ValueError("CUAI v2 目录只应提供公开模型名。")
             name = public_label(model["name"])
             if (not MODEL_NAME.fullmatch(name) or HOST_TEXT.search(name)
-                    or "//" in name or "@" in name or name.lower() in names):
+                    or "//" in name or "@" in name or name in names):
                 raise ValueError("CUAI v2 目录的模型名无效或重复。")
-            names.add(name.lower())
+            names.add(name)
     return snapshot
 
 
@@ -388,6 +388,30 @@ def reference_price_is_mappable(price):
     return "计量价阶" not in names and len(names) == len(set(names))
 
 
+def reference_pricing_plan(prices, preferred):
+    by_model = {}
+    for row in prices["models"]:
+        by_model.setdefault(row["name"].lower(), []).append(row)
+
+    planned, unmapped = [], []
+    for spellings in by_model.values():
+        quoted = [row for row in spellings if row["reference_price"] is not None]
+        if not quoted:
+            planned.append(spellings[0])
+            continue
+        # The downstream pricing table matches model names case-insensitively.
+        # Compare the actual published prices. The display multiplier is already included.
+        basis = [{key: value for key, value in row["reference_price"].items()
+                  if key != "display_multiplier"} for row in quoted]
+        if not reference_price_is_mappable(quoted[0]["reference_price"]) or any(
+            price != basis[0] for price in basis[1:]
+        ):
+            unmapped.extend(row["name"] for row in quoted)
+            continue
+        planned.append(min(quoted, key=lambda row: (row["name"] not in preferred, row["name"])))
+    return {"models": planned}, unmapped
+
+
 def reference_price_cards(source, prices, existing=()):
     cards = []
     replaced = {model["name"].lower() for model in prices["models"]
@@ -481,17 +505,26 @@ def read_selection_config(target, state):
         if state["groups"]:
             raise ValueError("已有同步号池，请先提供 cuai-relay-pools.json；使用空列表可明确停用全部。") from None
         return {"enabled": [], "price_modes": {}}
-    if (not isinstance(selection, dict)
-            or not {"enabled"} <= selection.keys() <= {"enabled", "price_modes"}
-            or not isinstance(selection["enabled"], list)
-            or any(not valid_pool_id(pool) for pool in selection["enabled"])
-            or len(set(selection["enabled"])) != len(selection["enabled"])):
-        raise ValueError("cuai-relay-pools.json 的 enabled 只接受不重复的 CUAI 公开号池 ID。")
+    if not isinstance(selection, dict):
+        raise ValueError("cuai-relay-pools.json 必须是号池选择配置。")
+    if "mode" in selection:
+        if (selection["mode"] != "all_authorized"
+                or not {"mode", "excluded"} <= selection.keys() <= {"mode", "excluded", "price_modes"}):
+            raise ValueError("自动发现配置须使用 all_authorized 和 excluded。")
+        field = "excluded"
+    else:
+        if not {"enabled"} <= selection.keys() <= {"enabled", "price_modes"}:
+            raise ValueError("手选配置须包含 enabled。")
+        field = "enabled"
+    if (not isinstance(selection[field], list)
+            or any(not valid_pool_id(pool) for pool in selection[field])
+            or len(set(selection[field])) != len(selection[field])):
+        raise ValueError("cuai-relay-pools.json 的号池列表只接受不重复的 CUAI 公开号池 ID。")
     modes = selection.get("price_modes", {})
     if (not isinstance(modes, dict)
             or any(not valid_pool_id(pool) or mode not in PRICE_MODES for pool, mode in modes.items())):
         raise ValueError("price_modes 只接受公开号池 ID 对应 manual 或 follow_cuai_reference。")
-    return {"enabled": selection["enabled"], "price_modes": modes}
+    return {**selection, "price_modes": modes}
 
 
 def relay_client(target):
@@ -509,7 +542,7 @@ def catalog(target):
             "reference_prices": prices["groups"], "reference_revision": prices["revision"]}
 
 
-def usage(target, pool_id, request_id=None, page=1):
+def usage(target, pool_id, request_id=None, page=1, *, include_token_counts=False):
     if (not valid_pool_id(pool_id) or not positive_id(page)
             or request_id is not None and (not isinstance(request_id, str)
                 or not REQUEST_ID.fullmatch(request_id) or HOST_TEXT.search(request_id))):
@@ -517,9 +550,17 @@ def usage(target, pool_id, request_id=None, page=1):
     query = {"group_id": pool_id, "page": page}
     if request_id is not None:
         query["request_id"] = request_id
+    if include_token_counts:
+        query["include_token_counts"] = "true"
     result = relay_client(target).call("GET", USAGE_ROUTE + "?" + urlencode(query))
     if not isinstance(result, dict) or result.get("currency") != "USD" or not isinstance(result.get("data"), list):
         raise ValueError("CUAI 未返回 USD 实扣账单。")
+    fields = ("request_id", "created_at", "actual_cost")
+    cache_fields = ("cache_read_tokens", "cache_creation_tokens")
+    if include_token_counts:
+        if result.get("includes_cache_token_counts") is not True:
+            raise ValueError("当前 CUAI 接口未确认返回缓存 Token 计数。")
+        fields += cache_fields
     records = []
     for row in result["data"]:
         if (not isinstance(row, dict) or not isinstance(row.get("request_id"), str)
@@ -528,13 +569,18 @@ def usage(target, pool_id, request_id=None, page=1):
                 or not math.isfinite(row["actual_cost"]) or row["actual_cost"] < 0):
             raise ValueError("CUAI 实扣账单包含无效的请求或金额。")
         contract_timestamp(row.get("created_at"))
-        records.append({name: row[name] for name in ("request_id", "created_at", "actual_cost")})
+        if include_token_counts and any(type(row.get(field)) is not int or row[field] < 0
+                                        for field in cache_fields):
+            raise ValueError("CUAI 实扣账单的缓存 Token 计数无效。")
+        records.append({name: row[name] for name in fields})
     paging = {}
     for field in ("page", "page_size", "total"):
         if field in result:
             if type(result[field]) is not int or result[field] < 0:
                 raise ValueError("CUAI 实扣账单的分页无效。")
             paging[field] = result[field]
+    if include_token_counts:
+        paging["includes_cache_token_counts"] = True
     return {"currency": "USD", "data": records, **paging}
 
 
@@ -723,7 +769,8 @@ def prepare_snapshot(target, snapshot, state=None, selection=None):
         raise ValueError("目录属于另一个 CUAI 账号。")
     if selection is None:
         selection = read_selection_config(target, state)
-    selected = set(selection["enabled"])
+    selected = ({group["id"] for group in snapshot["groups"]} - set(selection["excluded"])
+                if selection.get("mode") == "all_authorized" else set(selection["enabled"]))
     active_sources = {g["id"]: g for g in snapshot["groups"] if g["id"] in selected and g["models"]}
     return state, selected, active_sources, selection["price_modes"]
 
@@ -776,8 +823,14 @@ def update_group_routing(local, group, changes):
 def priced_models(group, offered):
     # Exact prices explicitly configured in this downstream group. New public
     # aliases never receive the CUAI purchase price or an unrelated fallback.
-    priced = {model.lower() for card in group.get("model_pricing") or [] for model in card["models"]}
-    return [model for model in offered if model.lower() in priced]
+    priced = {model.lower(): model for card in group.get("model_pricing") or [] for model in card["models"]}
+    preferred = set((group.get("model_allowlist") or {}).get("models") or [])
+    by_model = {}
+    for model in offered:
+        if model.lower() in priced:
+            by_model.setdefault(model.lower(), []).append(model)
+    return [min(spellings, key=lambda model: (model not in preferred, model != priced[key], model))
+            for key, spellings in by_model.items()]
 
 
 def comparable_price_content(value):
@@ -862,7 +915,7 @@ def initialize_public_catalog(target, groups_by_id, managed):
     specification = {
         "groups": {group_id: group["name"] for group_id, group in groups_by_id.items()},
         "managed": {group_id: {"name": source["name"][:128].rstrip(), "platform": source["platform"],
-                              "models": [model["name"] for model in source["models"]]} if source else {}
+                              "models": [model["name"] for model in source["models"]]} if source else {"models": []}
                     for group_id, source in managed.items()},
     }
     encoded = base64.b64encode(json.dumps(specification).encode()).decode("ascii")
@@ -924,14 +977,7 @@ BEGIN
         IF spec ? 'models' THEN
             entry := jsonb_build_object('name', entry->>'public_name', 'platform', spec->'platform',
                 'pool_type', 'stable', 'catalog_models', spec->'models') || entry;
-            SELECT COALESCE(jsonb_agg(to_jsonb(item.name) ORDER BY item.first_seen), '[]'::jsonb)
-            INTO models FROM (
-                SELECT name, min(item_order) AS first_seen
-                FROM jsonb_array_elements_text(
-                    COALESCE(NULLIF(entry->'catalog_models', 'null'::jsonb), '[]'::jsonb) || (spec->'models')
-                ) WITH ORDINALITY AS listed(name, item_order)
-                GROUP BY name
-            ) AS item;
+            models := spec->'models';
             entry := entry || jsonb_build_object('catalog_models', models);
         ELSIF native.name = 'default' AND NOT (catalog ? native.name) THEN
             entry := entry || '{{"visible":false}}'::jsonb;
@@ -990,7 +1036,8 @@ def ensure_local_group(local, groups_by_id, name, source, link, state_file, stat
     return group
 
 
-def ensure_local_account(local, accounts_by_id, group, source, name, owner, models, key, link, state_file, state):
+def ensure_local_account(local, accounts_by_id, group, source, name, owner, models, key, link, state_file, state,
+                         activate=True):
     credential = {"base_url": BASE, "api_key": key}
     extra = {"cuai_relay_source": owner, "cuai_models": models}
     fingerprint = hashlib.sha256(key.encode()).hexdigest()
@@ -999,10 +1046,17 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     if link["account_id"] is None:
         account = next((item for item in accounts_by_id.values() if item["name"] == name), None)
         if account is None:
+            if not activate and group["status"] != "inactive":
+                raise RuntimeError("未定价的新连接须先停用所属号池。")
+            link["account_initializing"] = True
+            save_private(state_file, state)
             result = local.call("POST", "/api/v1/admin/accounts", {
                 "name": name, "platform": source["platform"], "type": "apikey", "credentials": credential,
                 "extra": extra, "group_ids": [group["id"]], "concurrency": 1, "priority": 1,
+                "expires_at": 1, "auto_pause_on_expired": True,
             }, "relay-create-account-" + name)
+            link["account_id"] = result["id"]
+            save_private(state_file, state)
             # The create DTO can omit group_ids. Confirm the persisted binding.
             account = local.call("GET", "/api/v1/admin/accounts/" + str(result["id"]))
             created = True
@@ -1016,7 +1070,28 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
             or account.get("group_ids") != [group["id"]]
             or (account.get("extra") or {}).get("cuai_relay_source") != owner):
         raise ValueError("本地连接已删除或关联发生变更，需要核对本站映射。")
+    initialized = False
+    if link.get("account_initializing"):
+        expiry = account.get("expires_at")
+        if expiry is not None:
+            if contract_timestamp(expiry) != dt.datetime.fromtimestamp(1, dt.timezone.utc):
+                raise ValueError("初始化连接的临时过期时间已被修改，请核对本站映射。")
+            # The existing create endpoint commits an account before binding
+            # groups. Expiry protects that interval; this single UPDATE makes
+            # it inactive while removing only our temporary expiry.
+            account = update_local(local, "accounts", account, {"status": "inactive", "expires_at": 0})
+            accounts_by_id[account["id"]] = account
+            if account["status"] != "inactive" or account.get("expires_at") is not None:
+                raise RuntimeError("本站未确认初始化连接已停用并清除临时过期时间。")
+        elif account["status"] != "inactive":
+            raise ValueError("初始化连接的过期保护已变化，请核对本站映射。")
+        link["account_disabled_at"] = account["updated_at"]
+        initialized = True
+        link.pop("account_initializing")
+        save_private(state_file, state)
     existing = account.get("extra") or {}
+    auto_disabled = bool(link.get("account_disabled_at") and account["status"] == "inactive"
+                         and account["updated_at"] == link["account_disabled_at"])
     desired = {**existing, **extra}
     # A reconnect of an RC3 public-ID mapping can retain local sale cards,
     # while obsolete automatically imported CUAI cost metadata is discarded.
@@ -1028,16 +1103,26 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     if (link.get("key_fingerprint") != fingerprint or (account.get("credentials") or {}).get("base_url") != BASE
             or (account.get("credentials_status") or {}).get("has_api_key") is False):
         updates["credentials"] = credential
-    if (link.get("account_disabled_at") and account["status"] == "inactive"
-            and account["updated_at"] == link["account_disabled_at"]):
+    if activate and auto_disabled:
         updates["status"] = "active"
     if updates:
         account = update_local(local, "accounts", account, updates)
         accounts_by_id[account["id"]] = account
+    if not activate:
+        if account["status"] != "inactive":
+            account = update_local(local, "accounts", account, {"status": "inactive"})
+            accounts_by_id[account["id"]] = account
+            link["account_disabled_at"] = account["updated_at"]
+            updates["status"] = "inactive"
+        elif auto_disabled:
+            link["account_disabled_at"] = account["updated_at"]
+        if account["status"] != "inactive":
+            raise RuntimeError("本站未确认未定价连接已停用。")
+    else:
+        link.pop("account_disabled_at", None)
     link["key_fingerprint"] = fingerprint
-    link.pop("account_disabled_at", None)
     link.pop("disabled_by_sync", None)
-    return account, bool(updates or created)
+    return account, bool(updates or created or initialized)
 
 
 def stop_local(local, records, resource, link, identifier, flag, state_file, state):
@@ -1073,11 +1158,14 @@ def stop_managed_pool(local, groups, accounts, gid, link, state_file, state):
     return group_stopped or account_stopped
 
 
-def stop_managed_pools(local, groups, accounts, pool_ids, state_file, state):
+def stop_managed_pools(local, groups, accounts, pool_ids, state_file, state, stopped=None):
     changed, invalid = 0, []
     for gid in sorted(pool_ids):
         try:
-            changed += stop_managed_pool(local, groups, accounts, gid, state["groups"][gid], state_file, state)
+            did_stop = stop_managed_pool(local, groups, accounts, gid, state["groups"][gid], state_file, state)
+            changed += did_stop
+            if did_stop and stopped is not None:
+                stopped.add(gid)
         except ValueError as error:
             invalid.append(str(error))
     if invalid:
@@ -1085,17 +1173,62 @@ def stop_managed_pools(local, groups, accounts, pool_ids, state_file, state):
     return changed
 
 
-def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected, sources, keys, price_modes):
+def snapshot_changes(state, snapshot, price_snapshot, selected, stopped):
+    prices = {group["id"]: group for group in price_snapshot["groups"]}
+    observed = {}
+    for group in snapshot["groups"]:
+        if group["id"] not in selected:
+            continue
+        observed[group["id"]] = {
+            "models": sorted(model["name"] for model in group["models"]),
+            "reference_prices": {
+                model["name"]: copy.deepcopy(model["reference_price"])
+                for model in prices[group["id"]]["models"]
+            },
+        }
+    previous = state.get("upstream_observed", {})
+    previous_ids = (set(previous) if "upstream_observed" in state
+                    else set(state["groups"]) if state.get("last_success") else set())
+    changes = {
+        "new_pools": sorted(observed.keys() - previous_ids),
+        "removed_pools": sorted(previous_ids - observed.keys()),
+        "stopped_pools": sorted(stopped),
+        "models_added": [], "models_removed": [], "reference_price_changes": [],
+    }
+    for gid in sorted(observed.keys() & previous.keys()):
+        before, after = previous[gid], observed[gid]
+        for field, models in (
+            ("models_added", set(after["models"]) - set(before["models"])),
+            ("models_removed", set(before["models"]) - set(after["models"])),
+            ("reference_price_changes", {
+                model for model in after["reference_prices"].keys() & before["reference_prices"].keys()
+                if after["reference_prices"][model] != before["reference_prices"][model]
+            }),
+        ):
+            if models:
+                changes[field].append({"group_id": gid, "models": sorted(models)})
+    return observed, changes
+
+
+def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected, sources, keys, price_modes,
+                    pre_stopped=()):
     state_file = target / STATE
     changed = 0
     waiting = []
+    stopped_pools = set(pre_stopped)
+    observed, changes = snapshot_changes(state, snapshot, price_snapshot, selected, stopped_pools)
     if state["groups"] or keys:
         groups_by_id = {group["id"]: group for group in local.all("/api/v1/admin/groups")}
         accounts_by_id = {account["id"]: account for account in local.all("/api/v1/admin/accounts")}
         changed += stop_managed_pools(local, groups_by_id, accounts_by_id,
-                                      state["groups"].keys() - keys.keys(), state_file, state)
+                                      state["groups"].keys() - keys.keys(), state_file, state, stopped_pools)
     prepared = {}
     reference_groups = {group["id"]: group for group in price_snapshot["groups"]}
+    unmapped_reference_models = []
+    for gid in sorted(selected):
+        if gid in reference_groups and gid not in keys:
+            _, unmapped = reference_pricing_plan(reference_groups[gid], ())
+            unmapped_reference_models.extend({"group_id": gid, "model": model} for model in unmapped)
     for gid in keys:
         source = sources[gid]
         name = managed_name(state["user_id"], gid)
@@ -1105,14 +1238,14 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             if any(item["name"] == name for item in groups_by_id.values()):
                 raise ValueError("本地号池名称冲突，请核对本站映射。")
             link = {"group_id": None, "account_id": None, "initializing": True,
-                    "price_mode": price_modes.get(gid, "follow_cuai_reference")}
+                    "price_mode": price_modes.get(gid, "manual")}
             state["groups"][gid] = link
             save_private(state_file, state)
         link["price_mode"] = price_modes.get(gid, link.get("price_mode", "manual"))
         group = ensure_local_group(local, groups_by_id, name, source, link, state_file, state)
         prepared[gid] = (group, link, name, created)
     initialized = set()
-    if prepared:
+    if state["groups"]:
         managed = {}
         for gid, link in state["groups"].items():
             group = groups_by_id.get(link["group_id"])
@@ -1131,11 +1264,14 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             link.pop("group_disabled_at", None)
         price_changed = False
         offered = [model["name"] for model in source["models"]]
+        preferred = set((group.get("model_allowlist") or {}).get("models") or [])
+        pricing_plan, unmapped = reference_pricing_plan(reference_groups[gid], preferred)
+        unmapped_reference_models.extend({"group_id": gid, "model": model} for model in unmapped)
         if link["price_mode"] == "follow_cuai_reference":
-            quoted = {model["name"] for model in reference_groups[gid]["models"]
+            quoted = {model["name"] for model in pricing_plan["models"]
                       if reference_price_is_mappable(model["reference_price"])}
             if quoted:
-                group, price_changed = apply_reference_prices(local, group, source, reference_groups[gid])
+                group, price_changed = apply_reference_prices(local, group, source, pricing_plan)
                 groups_by_id[group["id"]] = group
             offered = [model for model in offered if model in quoted]
         if restore and price_changed:
@@ -1152,14 +1288,18 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
                 updates["model_allowlist"] = desired
             if updates:
                 group = update_group_routing(local, group, updates)
+                groups_by_id[group["id"]] = group
         else:
             stopped = stop_managed_pool(local, groups_by_id, accounts_by_id, gid, link, state_file, state)
+            if stopped:
+                stopped_pools.add(gid)
+            group = groups_by_id[group["id"]]
             waiting.append(gid)
-        account, account_changed = None, False
-        if available:
-            owner = {"user_id": state["user_id"], "group_id": gid}
-            account, account_changed = ensure_local_account(local, accounts_by_id, group, source, name, owner,
-                                                            available, key, link, state_file, state)
+        owner = {"user_id": state["user_id"], "group_id": gid}
+        account, account_changed = ensure_local_account(
+            local, accounts_by_id, group, source, name, owner, available, key, link, state_file, state,
+            activate=bool(available),
+        )
         restored = bool(available and restore and account["status"] == "active")
         if restored:
             group = update_group_routing(local, group, {"status": "active"})
@@ -1171,6 +1311,9 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     state["last_success"] = at.isoformat()
     state["revision"] = snapshot["revision"]
     state["reference_revision"] = price_snapshot["revision"]
+    changes["stopped_pools"] = sorted(stopped_pools)
+    state["upstream_observed"] = observed
+    state["last_changes"] = changes
     save_private(state_file, state)
     return {"updated_groups": changed, "selected_groups": sorted(selected),
             "unavailable_selected_groups": sorted(selected - keys.keys()),
@@ -1179,13 +1322,8 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             "unpublished_price_dimensions": [
                 item for item in unpublished_price_dimensions(price_snapshot) if item["group_id"] in selected
             ],
-            "unmapped_reference_models": [
-                {"group_id": group["id"], "model": model["name"]}
-                for group in price_snapshot["groups"] if group["id"] in selected
-                for model in group["models"]
-                if model["reference_price"] is not None
-                and not reference_price_is_mappable(model["reference_price"])
-            ],
+            "unmapped_reference_models": unmapped_reference_models,
+            "changes": changes,
             "last_success": state["last_success"], "real_model_call_verified": False}
 
 
@@ -1195,15 +1333,18 @@ def synchronize(target, local=None):
         state = read_sync_state(target)
         selection = None
         deselected_updates = 0
+        stopped = set()
         if state is not None:
             selection = read_selection_config(target, state)
-            deselected = state["groups"].keys() - set(selection["enabled"])
+            deselected = (state["groups"].keys() & set(selection["excluded"])
+                          if selection.get("mode") == "all_authorized"
+                          else state["groups"].keys() - set(selection["enabled"]))
             if deselected:
                 local = local or bound_local_client(target)
                 groups = {group["id"]: group for group in local.all("/api/v1/admin/groups")}
                 accounts = {account["id"]: account for account in local.all("/api/v1/admin/accounts")}
                 deselected_updates = stop_managed_pools(local, groups, accounts, deselected,
-                                                        target / STATE, state)
+                                                        target / STATE, state, stopped)
         client = relay_client(target)
         snapshot = checked_catalog(client.call("GET", CATALOG_ROUTE))
         prices = checked_reference_prices(client.call("GET", REFERENCE_PRICES_ROUTE), snapshot)
@@ -1214,7 +1355,8 @@ def synchronize(target, local=None):
         if sources:
             key_data = client.call("POST", KEYS_ROUTE, {"group_ids": sorted(sources)})
             keys = active_keys(key_data, state["user_id"], sources, at)
-        result = import_snapshot(target, snapshot, prices, local, at, state, selected, sources, keys, price_modes)
+        result = import_snapshot(target, snapshot, prices, local, at, state, selected, sources, keys, price_modes,
+                                 pre_stopped=stopped)
         result["updated_groups"] += deselected_updates
         return result
 
@@ -1222,6 +1364,8 @@ def synchronize(target, local=None):
 def connect(target, session_file, days, session_kind=None, installation_name=None):
     preflight(target)
     local = bound_local_client(target)
+    if not (target / SELECTION).exists() and not (target / STATE).exists():
+        save_private(target / SELECTION, {"mode": "all_authorized", "excluded": [], "price_modes": {}})
     authorization = None
     if not (target / AUTHORIZATION).is_file():
         authorization = authorize(target, session_file, days, session_kind=session_kind,
@@ -1277,6 +1421,7 @@ def main():
     p.add_argument("--installation-name")
     p.add_argument("--pool-id")
     p.add_argument("--request-id")
+    p.add_argument("--include-token-counts", action="store_true", help="include billed cache token counts in usage")
     p.add_argument("--page", type=int, default=1)
     p.add_argument("--days", type=int, default=365)
     p.add_argument("--interval", type=int, default=60)
@@ -1296,8 +1441,8 @@ def main():
         p.error("--local-session-file requires local-login")
     if a.action == "usage" and not a.pool_id:
         p.error("usage requires --pool-id")
-    if a.action != "usage" and (a.pool_id or a.request_id or a.page != 1):
-        p.error("--pool-id, --request-id and --page are only for usage")
+    if a.action != "usage" and (a.pool_id or a.request_id or a.page != 1 or a.include_token_counts):
+        p.error("--pool-id, --request-id, --page and --include-token-counts are only for usage")
     while True:
         try:
             if a.action == "preflight":
@@ -1314,7 +1459,7 @@ def main():
             elif a.action == "local-login":
                 result = local_login(target, a.local_session_file)
             elif a.action == "usage":
-                result = usage(target, a.pool_id, a.request_id, a.page)
+                result = usage(target, a.pool_id, a.request_id, a.page, include_token_counts=a.include_token_counts)
             elif a.action == "install-service":
                 result = install_service(target, a.interval)
             else:

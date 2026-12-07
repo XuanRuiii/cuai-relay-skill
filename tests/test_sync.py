@@ -72,8 +72,12 @@ class LocalAPI:
             self.touch(item)
             if not is_group:
                 group = next(group for group in self.groups if group["id"] == item["group_ids"][0])
-                assert group["model_allowlist"]["enabled"]
-                assert group.get("model_pricing"), "connected before local price configuration"
+                assert item["expires_at"] == 1 and item["auto_pause_on_expired"] is True, \
+                    "account must be unschedulable before its group binding is committed"
+                item["expires_at"] = "1970-01-01T00:00:01Z"
+                if group["status"] != "inactive":
+                    assert group["model_allowlist"]["enabled"]
+                    assert group.get("model_pricing"), "active connection before local price configuration"
             objects.append(item)
             if not is_group:
                 return {k: copy.deepcopy(v) for k, v in item.items() if k != "group_ids"}
@@ -82,6 +86,9 @@ class LocalAPI:
             record_id = int(path.rsplit("/", 1)[1])
             item = next(o for o in objects if o["id"] == record_id)
             item.update(copy.deepcopy(payload))
+            if not is_group and payload.get("expires_at") == 0:
+                assert payload.get("status") == "inactive", "temporary expiry must clear atomically with pausing"
+                item["expires_at"] = None
             self.touch(item)
             return copy.deepcopy(item)
         raise AssertionError((method, path))
@@ -140,6 +147,18 @@ class SyncTests(unittest.TestCase):
         return sync.import_snapshot(self.target, self.snapshot, reference_prices(self.snapshot),
                                     self.local, self.at, state, selected, sources, keys, modes)
 
+    def auto_select(self, *excluded):
+        (self.target / sync.SELECTION).write_text(json.dumps({
+            "mode": "all_authorized", "excluded": list(excluded), "price_modes": {},
+        }))
+
+    def run_remote_sync(self):
+        remote = Mock()
+        remote.call.side_effect = [self.snapshot, reference_prices(self.snapshot), self.keys]
+        with patch.object(sync, "relay_client", return_value=remote):
+            result = sync.synchronize(self.target, self.local)
+        return result, remote
+
     def activate_locally(self):
         group = self.local.groups[0]
         group.update(status="active", rate_multiplier=1.8, basis_ratio=1.2, daily_limit_usd=9,
@@ -182,6 +201,240 @@ class SyncTests(unittest.TestCase):
         authorize.assert_not_called()
         synchronize.assert_called_once_with(self.target, local)
 
+    def test_first_connect_persists_automatic_selection_without_exposing_authorization_id(self):
+        self.authorize_fixture()
+        (self.target / sync.SELECTION).unlink()
+        with patch.object(sync, "preflight"), patch.object(sync, "bound_local_client", return_value=self.local), \
+                patch.object(sync, "synchronize", return_value={"updated_groups": 0}):
+            sync.connect(self.target, None, 365)
+        self.assertEqual(json.loads((self.target / sync.SELECTION).read_text()), {
+            "mode": "all_authorized", "excluded": [], "price_modes": {},
+        })
+
+    def test_automatic_selection_discovers_future_pool_and_never_duplicates_connections(self):
+        self.auto_select()
+        first, _ = self.run_remote_sync()
+        self.assertEqual(first["changes"]["new_pools"], [POOL])
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+        self.assertEqual(self.local.accounts[0]["credentials"]["api_key"], MODEL_KEY)
+        self.activate_locally()
+        self.run_remote_sync()
+        self.snapshot["groups"].append(public_pool(SECOND))
+        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
+        second, remote = self.run_remote_sync()
+        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": sorted([POOL, SECOND])})
+        self.assertEqual(second["changes"]["new_pools"], [SECOND])
+        self.assertEqual(len(self.local.accounts), 2)
+        self.assertEqual(self.local.accounts[1]["status"], "inactive")
+        self.assertEqual(self.local.accounts[1]["credentials"]["api_key"], SECOND_KEY)
+        self.assertEqual(json.loads((self.target / sync.STATE).read_text())["groups"][SECOND]["price_mode"], "manual")
+        self.local.writes.clear()
+        unchanged, _ = self.run_remote_sync()
+        self.assertEqual(len(self.local.accounts), 2)
+        self.assertEqual(self.local.writes, [])
+        self.assertTrue(all(not entries for entries in unchanged["changes"].values()))
+        self.assertEqual(self.local.groups[0]["model_pricing"][0]["input_price"], .00003)
+        self.assertEqual((self.local.groups[0]["rate_multiplier"], self.local.groups[0]["basis_ratio"]), (1.8, 1.2))
+
+    def test_new_connection_is_born_expired_then_atomically_paused_before_expiry_clear(self):
+        self.run_sync()
+        account_writes = [(method, payload) for method, path, payload in self.local.writes
+                          if "/accounts" in path]
+        self.assertEqual(account_writes[0][0], "POST")
+        self.assertEqual(account_writes[0][1]["expires_at"], 1)
+        self.assertIs(account_writes[0][1]["auto_pause_on_expired"], True)
+        self.assertEqual(account_writes[1], ("PUT", {"status": "inactive", "expires_at": 0}))
+        self.assertIsNone(self.local.accounts[0]["expires_at"])
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+
+    def test_failed_initial_pause_reuses_the_expired_account_on_retry(self):
+        call = self.local.call
+
+        def fail_pause(method, path, payload=None, idem=None):
+            if method == "PUT" and "/accounts/" in path and payload.get("expires_at") == 0:
+                raise RuntimeError("PUT account: HTTP 503")
+            return call(method, path, payload, idem)
+
+        with patch.object(self.local, "call", side_effect=fail_pause), self.assertRaisesRegex(RuntimeError, "503"):
+            self.run_sync()
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertEqual(state["groups"][POOL]["account_id"], self.local.accounts[0]["id"])
+        self.assertIs(state["groups"][POOL]["account_initializing"], True)
+        self.assertIsNone(state["last_success"])
+        self.assertEqual(self.local.accounts[0]["expires_at"], "1970-01-01T00:00:01Z")
+        result = self.run_sync()
+        self.assertEqual(len(self.local.accounts), 1)
+        self.assertEqual(result["changes"]["new_pools"], [POOL])
+        self.assertEqual(sum(method == "POST" and path.endswith("/accounts")
+                             for method, path, _ in self.local.writes), 1)
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+        self.assertIsNone(self.local.accounts[0]["expires_at"])
+        self.assertNotIn("account_initializing", json.loads((self.target / sync.STATE).read_text())["groups"][POOL])
+
+    def test_account_created_before_response_failure_is_reused_by_its_managed_name(self):
+        call = self.local.call
+
+        def fail_response(method, path, payload=None, idem=None):
+            response = call(method, path, payload, idem)
+            if method == "POST" and path.endswith("/accounts"):
+                raise RuntimeError("connection dropped after commit")
+            return response
+
+        with patch.object(self.local, "call", side_effect=fail_response), self.assertRaisesRegex(RuntimeError, "dropped"):
+            self.run_sync()
+        self.assertEqual(self.local.accounts[0]["expires_at"], "1970-01-01T00:00:01Z")
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertIsNone(state["groups"][POOL]["account_id"])
+        self.assertIs(state["groups"][POOL]["account_initializing"], True)
+        self.run_sync()
+        self.assertEqual(len(self.local.accounts), 1)
+        self.assertEqual(sum(method == "POST" and path.endswith("/accounts")
+                             for method, path, _ in self.local.writes), 1)
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+
+    def test_committed_initial_pause_with_lost_response_can_recover_after_local_pricing(self):
+        call = self.local.call
+
+        def fail_response(method, path, payload=None, idem=None):
+            response = call(method, path, payload, idem)
+            if method == "PUT" and "/accounts/" in path and payload.get("expires_at") == 0:
+                raise RuntimeError("connection dropped after pause commit")
+            return response
+
+        with patch.object(self.local, "call", side_effect=fail_response), self.assertRaisesRegex(RuntimeError, "dropped"):
+            self.run_sync()
+        account = self.local.accounts[0]
+        self.assertEqual(account["status"], "inactive")
+        self.assertIsNone(account["expires_at"])
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertIs(state["groups"][POOL]["account_initializing"], True)
+        self.run_sync()
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertEqual(state["groups"][POOL]["account_disabled_at"], account["updated_at"])
+        self.activate_locally()
+        self.run_sync()
+        self.assertEqual(account["status"], "active")
+        self.assertEqual(len(self.local.accounts), 1)
+        self.assertEqual(sum(method == "POST" and path.endswith("/accounts")
+                             for method, path, _ in self.local.writes), 1)
+
+    def test_initialization_does_not_clear_an_expiry_changed_by_the_operator(self):
+        call = self.local.call
+
+        def fail_pause(method, path, payload=None, idem=None):
+            if method == "PUT" and "/accounts/" in path and payload.get("expires_at") == 0:
+                raise RuntimeError("PUT account: HTTP 503")
+            return call(method, path, payload, idem)
+
+        with patch.object(self.local, "call", side_effect=fail_pause), self.assertRaises(RuntimeError):
+            self.run_sync()
+        self.local.accounts[0]["expires_at"] = "2028-01-01T00:00:00Z"
+        self.local.writes.clear()
+        with self.assertRaisesRegex(ValueError, "临时过期时间已被修改"):
+            self.run_sync()
+        self.assertEqual(self.local.accounts[0]["expires_at"], "2028-01-01T00:00:00Z")
+        self.assertTrue(all("expires_at" not in payload for _, _, payload in self.local.writes))
+
+    def test_automatic_selection_reports_model_removal_and_clears_removed_pool_catalog(self):
+        self.auto_select()
+        self.snapshot["groups"] = [public_pool(models=("model-a", "model-b")), public_pool(SECOND)]
+        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
+        self.run_remote_sync()
+        group = self.activate_locally()
+        second = self.local.groups[1]
+        second.update(status="active", model_pricing=copy.deepcopy(group["model_pricing"]))
+        self.run_remote_sync()
+        self.snapshot["groups"] = [public_pool()]
+        self.keys["keys"] = [model_key()]
+        self.initialize_public_catalog.reset_mock()
+        result, remote = self.run_remote_sync()
+        self.assertEqual(result["changes"]["removed_pools"], [SECOND])
+        self.assertEqual(result["changes"]["stopped_pools"], [SECOND])
+        self.assertEqual(result["changes"]["models_removed"], [{"group_id": POOL, "models": ["model-b"]}])
+        self.assertEqual(self.initialize_public_catalog.call_args.args[2], {
+            group["id"]: public_pool(), second["id"]: None,
+        })
+        self.assertEqual((second["status"], self.local.accounts[1]["status"]), ("inactive", "inactive"))
+        self.assertEqual(len(self.local.accounts), 2)
+        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": [POOL]})
+
+    def test_complete_empty_catalog_stops_all_managed_pools_and_clears_their_directory(self):
+        self.auto_select()
+        self.run_remote_sync()
+        group = self.activate_locally()
+        self.run_remote_sync()
+        self.snapshot["groups"] = []
+        self.initialize_public_catalog.reset_mock()
+        result, remote = self.run_remote_sync()
+        self.assertEqual(result["selected_groups"], [])
+        self.assertEqual(result["changes"]["removed_pools"], [POOL])
+        self.assertEqual(result["changes"]["stopped_pools"], [POOL])
+        self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("inactive", "inactive"))
+        self.assertEqual(self.initialize_public_catalog.call_args.args[2], {group["id"]: None})
+        self.assertEqual([call.args for call in remote.call.call_args_list],
+                         [("GET", sync.CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE)])
+        self.assertEqual(len(self.local.accounts), 1)
+
+    def test_automatic_exclusion_stops_only_excluded_pool_before_upstream_failure(self):
+        self.auto_select()
+        self.snapshot["groups"].append(public_pool(SECOND))
+        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
+        self.run_remote_sync()
+        group = self.activate_locally()
+        second = self.local.groups[1]
+        second.update(status="active", model_pricing=copy.deepcopy(group["model_pricing"]))
+        self.run_remote_sync()
+        previous = json.loads((self.target / sync.STATE).read_text())
+        self.auto_select(SECOND)
+        remote = Mock()
+        remote.call.side_effect = RuntimeError("GET catalog: HTTP 503")
+        with patch.object(sync, "relay_client", return_value=remote), self.assertRaisesRegex(RuntimeError, "503"):
+            sync.synchronize(self.target, self.local)
+        self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("active", "active"))
+        self.assertEqual((second["status"], self.local.accounts[1]["status"]), ("inactive", "inactive"))
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertEqual(state["last_success"], previous["last_success"])
+        self.assertEqual(state["last_changes"], previous["last_changes"])
+        self.assertEqual(state["upstream_observed"], previous["upstream_observed"])
+
+    def test_automatic_selection_partial_or_failed_upstream_keeps_active_configuration(self):
+        self.auto_select()
+        self.run_remote_sync()
+        self.activate_locally()
+        self.run_remote_sync()
+        saved = (self.target / sync.STATE).read_bytes()
+        configuration = copy.deepcopy((self.local.groups, self.local.accounts))
+        invalid_catalog = {**self.snapshot, "complete": False, "groups": []}
+        invalid_prices = {**reference_prices(self.snapshot), "complete": False, "groups": []}
+        failures = [
+            [invalid_catalog],
+            [self.snapshot, invalid_prices],
+            RuntimeError("GET catalog: HTTP 503"),
+            [self.snapshot, reference_prices(self.snapshot), RuntimeError("POST reconcile: HTTP 403")],
+        ]
+        self.local.writes.clear()
+        for responses in failures:
+            with self.subTest(responses=responses):
+                remote = Mock()
+                remote.call.side_effect = responses
+                with patch.object(sync, "relay_client", return_value=remote), \
+                        self.assertRaises((ValueError, RuntimeError)):
+                    sync.synchronize(self.target, self.local)
+                self.assertEqual((self.local.groups, self.local.accounts), configuration)
+                self.assertEqual((self.target / sync.STATE).read_bytes(), saved)
+                self.assertEqual(self.local.writes, [])
+
+    def test_automatic_selection_rejects_mixed_modes_and_duplicate_exclusions(self):
+        for selection in (
+            {"mode": "all_authorized", "enabled": [], "excluded": []},
+            {"mode": "all_authorized"},
+            {"mode": "all_authorized", "excluded": [POOL, POOL]},
+        ):
+            with self.subTest(selection=selection):
+                (self.target / sync.SELECTION).write_text(json.dumps(selection))
+                with self.assertRaises(ValueError):
+                    sync.prepare_snapshot(self.target, self.snapshot)
+
     def test_v1_response_is_rejected_before_reconciling_or_writing(self):
         self.authorize_fixture()
         remote = Mock()
@@ -220,6 +473,8 @@ class SyncTests(unittest.TestCase):
             "name": "fixture-site", "manage_keys": True, "expires_in_days": 365,
         })
         self.assertNotIn("token", result)
+        self.assertNotIn("authorization_id", result)
+        self.assertIs(result["authorized"], True)
         saved = self.target / sync.AUTHORIZATION
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(saved.read_text()), {
@@ -275,7 +530,8 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result["waiting_for_local_activation"], [POOL])
         self.assertEqual(len(self.local.groups), 1)
         self.assertEqual(self.local.groups[0]["status"], "inactive")
-        self.assertEqual(self.local.accounts, [])
+        self.assertEqual(len(self.local.accounts), 1)
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
 
     def test_prepares_hidden_default_and_selected_pool_catalog_inputs_before_model_binding(self):
         self.local.groups.append({"id": 1, "name": "default", "platform": "openai", "status": "active"})
@@ -371,6 +627,7 @@ class SyncTests(unittest.TestCase):
         self.run_sync()
         group = self.activate_locally()
         previous_state = (self.target / sync.STATE).read_bytes()
+        previous_accounts = copy.deepcopy(self.local.accounts)
         self.local.writes.clear()
         self.initialize_public_catalog.reset_mock()
         self.initialize_public_catalog.side_effect = RuntimeError("catalog update failed")
@@ -381,7 +638,7 @@ class SyncTests(unittest.TestCase):
 
         self.initialize_public_catalog.assert_called_once()
         self.assertEqual(self.local.writes, [])
-        self.assertEqual(self.local.accounts, [])
+        self.assertEqual(self.local.accounts, previous_accounts)
         self.assertEqual(group["status"], "active")
         self.assertEqual((self.target / sync.STATE).read_bytes(), previous_state)
 
@@ -389,11 +646,13 @@ class SyncTests(unittest.TestCase):
         run = self.run_sync()
         self.assertEqual(run["waiting_for_local_activation"], [POOL])
         self.assertEqual(self.local.groups[0]["status"], "inactive")
-        self.assertEqual(self.local.accounts, [])
+        self.assertEqual(len(self.local.accounts), 1)
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
         group = self.activate_locally()
         own_prices = copy.deepcopy(group["model_pricing"])
         self.snapshot["groups"][0] = public_pool(models=("model-a", "model-b"))
-        self.run_sync()
+        added = self.run_sync()
+        self.assertEqual(added["changes"]["models_added"], [{"group_id": POOL, "models": ["model-b"]}])
         self.assertEqual(group["model_allowlist"], {"enabled": True, "models": ["model-a"]})
         self.assertEqual(group["model_pricing"], own_prices)
         self.assertEqual((group["rate_multiplier"], group["basis_ratio"], group["daily_limit_usd"]), (1.8, 1.2, 9))
@@ -537,7 +796,8 @@ class SyncTests(unittest.TestCase):
         self.keys["keys"][0]["expires_at"] = "2025-01-01T00:00:00.123456789Z"
         self.run_sync()
         self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("inactive", "inactive"))
-        self.initialize_public_catalog.assert_not_called()
+        self.initialize_public_catalog.assert_called_once()
+        self.assertEqual(self.initialize_public_catalog.call_args.args[2], {group["id"]: None})
 
     def test_unselected_key_and_other_account_are_rejected_before_writes(self):
         self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
@@ -559,6 +819,12 @@ class SyncTests(unittest.TestCase):
         with self.assertRaises(ValueError) as error:
             self.run_sync()
         self.assertNotIn("vendor.example.invalid", str(error.exception))
+        self.assertEqual(self.local.writes, [])
+
+    def test_exact_duplicate_in_public_catalog_fails_closed(self):
+        self.snapshot["groups"][0] = public_pool(models=("Model-A", "model-a", "model-a"))
+        with self.assertRaisesRegex(ValueError, "模型名无效或重复"):
+            self.run_sync()
         self.assertEqual(self.local.writes, [])
 
     def test_numeric_legacy_state_stops_before_reassignment(self):
@@ -595,6 +861,46 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(sync.usage(self.target, POOL, "client:req_17", 2),
                              {"currency": "USD", "data": [record, withheld], "page": 2, "total": 26})
         remote.call.assert_called_once_with("GET", f"{sync.USAGE_ROUTE}?group_id={POOL}&page=2&request_id=client%3Areq_17")
+
+    def test_usage_adds_only_validated_cache_counts_when_requested(self):
+        self.authorize_fixture()
+        remote = Mock()
+        row = {"request_id": "client:req_17", "created_at": "2026-12-03T17:30:00Z", "actual_cost": .002,
+               "cache_read_tokens": 1024, "cache_creation_tokens": 0}
+        remote.call.return_value = {
+            "currency": "USD", "data": [{**row, "source_url": PRIVATE_FIXTURE_URL, "output_tokens": 16}],
+            "includes_cache_token_counts": True, "page": 1,
+        }
+        with patch.object(sync, "Client", return_value=remote):
+            self.assertEqual(sync.usage(self.target, POOL, "client:req_17", include_token_counts=True), {
+                "currency": "USD", "data": [row], "page": 1, "includes_cache_token_counts": True,
+            })
+            remote.call.assert_called_once_with(
+                "GET", f"{sync.USAGE_ROUTE}?group_id={POOL}&page=1&request_id=client%3Areq_17&include_token_counts=true")
+            self.assertEqual(sync.usage(self.target, POOL), {
+                "currency": "USD", "data": [{key: row[key] for key in ("request_id", "created_at", "actual_cost")}],
+                "page": 1,
+            })
+
+    def test_usage_cache_counts_require_server_confirmation_and_both_row_counts(self):
+        self.authorize_fixture()
+        remote = Mock()
+        result = {"currency": "USD", "data": []}
+        with patch.object(sync, "Client", return_value=remote):
+            remote.call.return_value = result
+            with self.assertRaisesRegex(ValueError, "未确认"):
+                sync.usage(self.target, POOL, include_token_counts=True)
+            result["includes_cache_token_counts"] = True
+            self.assertEqual(sync.usage(self.target, POOL, include_token_counts=True), result)
+            row = {"request_id": "client:req_17", "created_at": "2026-12-03T17:30:00Z", "actual_cost": .002,
+                   "cache_read_tokens": 0}
+            result["data"].append(row)
+            with self.assertRaisesRegex(ValueError, "计数无效"):
+                sync.usage(self.target, POOL, include_token_counts=True)
+            for invalid in (True, -1, "0"):
+                row["cache_creation_tokens"] = invalid
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "计数无效"):
+                    sync.usage(self.target, POOL, include_token_counts=True)
 
 
 if __name__ == "__main__":

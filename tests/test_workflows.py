@@ -71,6 +71,17 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(len({values[k] for k in ["ADMIN_PASSWORD", "POSTGRES_PASSWORD",
                                                   "JWT_SECRET", "TOTP_ENCRYPTION_KEY"]}), 4)
 
+    def test_new_site_tracks_future_authorized_pools_and_repeat_preserves_selection(self):
+        self.prepare()
+        selection = self.target / "cuai-relay-pools.json"
+        self.assertEqual(json.loads(selection.read_text()), {
+            "mode": "all_authorized", "excluded": [], "price_modes": {},
+        })
+        manual = {"enabled": ["svc_" + "a" * 24], "price_modes": {}}
+        selection.write_text(json.dumps(manual))
+        self.prepare()
+        self.assertEqual(json.loads(selection.read_text()), manual)
+
     def test_foreign_directory_is_untouched(self):
         self.target.mkdir()
         sentinel = self.target / "existing.txt"
@@ -267,7 +278,8 @@ class PreparationTests(unittest.TestCase):
                 patch.object(deploy, "docker_environment"), \
                 patch.object(deploy.subprocess, "run") as run, \
                 patch.object(deploy, "health", side_effect=health), patch("sync.connect", side_effect=connect) as cuai, \
-                patch("sync.catalog", side_effect=catalog):
+                patch("sync.catalog", side_effect=catalog), \
+                patch("sync.install_service", return_value={"service": "fixture.service"}) as service:
             rc, out, err = self.cli("setup", "--admin-email", "owner@example.com")
         self.assertEqual(rc, 0, err)
         self.assertTrue(json.loads(out)["containers_started"])
@@ -275,6 +287,34 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-3:], ["up", "-d", "--build"])
         cuai.assert_called_once()
         download.assert_called_once()
+        service.assert_called_once_with(self.target.resolve(), 60)
+        self.assertEqual(json.loads(out)["auto_sync"], {"service": "fixture.service"})
+
+    def test_setup_external_supervisor_option_does_not_install_systemd(self):
+        with patch.object(deploy, "download_runtime", return_value=(self.archive, self.sha256)), \
+                patch.object(deploy, "docker_environment"), patch.object(deploy.subprocess, "run"), \
+                patch.object(deploy, "health", return_value="health"), \
+                patch("sync.connect", return_value={"selected_groups": []}), \
+                patch("sync.catalog", return_value={"groups": []}), \
+                patch("sync.install_service") as service:
+            rc, out, err = self.cli("setup", "--admin-email", "owner@example.com", "--no-auto-sync")
+        self.assertEqual(rc, 0, err)
+        service.assert_not_called()
+        self.assertEqual(json.loads(out)["auto_sync"], {
+            "installed": False, "requires_external_supervisor": True,
+        })
+
+    def test_setup_reports_service_failure_and_retains_prepared_site(self):
+        with patch.object(deploy, "download_runtime", return_value=(self.archive, self.sha256)), \
+                patch.object(deploy, "docker_environment"), patch.object(deploy.subprocess, "run"), \
+                patch.object(deploy, "health", return_value="health"), \
+                patch("sync.connect", return_value={"selected_groups": []}), \
+                patch("sync.catalog", return_value={"groups": []}), \
+                patch("sync.install_service", side_effect=RuntimeError("fixture service failure")):
+            rc, _, err = self.cli("setup", "--admin-email", "owner@example.com")
+        self.assertEqual(rc, 1)
+        self.assertIn("fixture service failure", err)
+        self.assertTrue((self.target / ".env").is_file())
 
     def test_setup_skips_cuai_connect_when_deployment_unhealthy(self):
         with patch.object(deploy, "download_runtime", return_value=(self.archive, self.sha256)), \
