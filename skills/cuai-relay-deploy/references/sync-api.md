@@ -10,7 +10,7 @@ python3 <skill-dir>/scripts/sync.py preflight --target /opt/cuai-relay
 
 1. 本站管理员通过 `/native/admin/dashboard` 确认本站管理员协议。下游本人完成 CUAI 登录和验证码或 MFA。用本人正常登录取得的短期访问令牌，私下在终端输入或由本人放入部署主机权限为 `0600` 的私有文件。原生会话用 `{"access_token":"本人短期会话"}`，浏览器会话增加 `"kind":"browser"`。手工安装的站点指定稳定的 `--installation-name`。
 2. 运行 `sync.py connect --target /opt/cuai-relay` 完成账号授权和首次同步。可指定 `--session-file`，终端输入原生令牌时使用 `--session-kind native`。脚本在后台建立本安装的同步授权并保存凭据，不需要站主领取或填写授权编号，也不需要 CUAI 管理员资格。
-3. 首次接入默认持续发现这个账号全部有权使用的公开号池，并在账号下逐池创建或复用模型 Key，再写入本站连接。配置保存在安装目录的 `cuai-relay-pools.json`，每次读取最新完整目录，不会把首次池列表固定下来。
+3. 首次接入默认持续发现 CUAI 已对外发布运营、当前启用且这个账号有权使用的公开号池，并在账号下逐池创建或复用模型 Key，再写入本站连接。内部、未发布、隐藏、停用和已删除的池不属于同步范围。配置保存在安装目录的 `cuai-relay-pools.json`，每次读取最新完整目录，不会把首次池列表固定下来。
 
 ```json
 {"mode":"all_authorized","excluded":[],"price_modes":{}}
@@ -24,9 +24,38 @@ python3 <skill-dir>/scripts/sync.py preflight --target /opt/cuai-relay
 
 同步结果的 `changes` 包含 `new_pools`、`removed_pools`、`stopped_pools`、`models_added`、`models_removed` 和 `reference_price_changes`；`watch` 将结果写入服务日志。可用 `journalctl -u <install-service 返回的服务名>` 查看。最近成功同步的完整参考报价保存在 `.cuai-sync-state.json` 的 `upstream_observed` 中，与本站售价分开；需要即时查询时运行 `sync.py catalog`。
 
+### 新上线或删除号池没有出现在本站
+
+在部署主机执行 `sync.py once --target /opt/cuai-relay`，按真实输出定位：
+
+- `selection_mode: "enabled"`：只处理固定名单。需要发现未来新池时，明确改用 `all_authorized`，保留已有 `price_modes` 和不想接入的池。
+- `changes.new_pools` 已列出新池，且在 `waiting_for_local_activation` 中：已同步，需要本站定价并手动启用；不是同步失败。
+- `changes.removed_pools` 或 `stopped_pools`：上游删除、停用或撤回后，本站对应托管池和连接停止使用。保留历史组记录与价卡，不物理删除账单。重复同步没有新变化时，这些数组为空。
+- 手动 `once` 成功但之后不再更新：检查同步服务日志及最近 `last_success`。仅运行一次不会持续同步。
+
+后台执行部署目录 `.cuai-sync-runtime/scripts` 中的独立副本，不直接执行你电脑上的 Skill。更新部署主机上的 Skill 后，运行：
+
+```sh
+python3 <skill-dir>/scripts/sync.py once --target /opt/cuai-relay
+python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
+```
+
+`install-service` 会先核对现有服务归属，再更新脚本并重启同步器；返回 `active: true` 和三个运行脚本的 SHA-256。只重启同步器，不重启模型转发容器。发现手工修改的服务或附加配置时，在覆盖脚本前报错，保留该配置供核对。
+
 CUAI 关闭或撤回权限的池会在成功取得完整快照后停用；移除的模型会从本站托管目录和路由删除。网络故障或不完整快照会报错，保留上一份有效配置，不会被当成“全部关池”。明确排除或从旧手选列表移除的池可在 CUAI 暂时不可达时先停用。
 
 撤销安装授权会中止后续读取与建 Key；已签发模型 Key 可在 CUAI 单独管理或撤销。同步凭据过期或被撤销时，由站主重新登录授权。
+
+已有授权文件失效时，反复执行 `setup` 不会自动换掉该文件。本人重新登录后，用新的私有会话完成授权，再验证及恢复同步：
+
+```sh
+python3 <skill-dir>/scripts/sync.py authorize --target /opt/cuai-relay \
+  --session-file /private/cuai-session.json
+python3 <skill-dir>/scripts/sync.py once --target /opt/cuai-relay
+python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
+```
+
+手工安装站点在 `authorize` 时继续传入原来的 `--installation-name`。无需删除原号池、价卡、数据库或历史映射。
 
 ## 公开价格同步与自主定价
 

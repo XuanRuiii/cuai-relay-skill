@@ -8,12 +8,20 @@ license: MIT
 
 本站的模型连接使用 CUAI 公网入口 `https://cuai.de5.net` 和 CUAI 签发的模型 Key。部署或接入使用已审查的 CUAI 专用运行版。供应商账号、URL、Key 和计价配置由 CUAI 主站持有。
 
+同步范围必须同时满足：CUAI 已对外发布运营、当前启用、对该账号可见且允许使用。只读取主站 v2 发布目录；不得用主站管理员号池列表、内部连接或模型 Key 的模型清单补齐未发布池。`all_authorized` 指上述范围内的全部号池，不是主站全部内部号池。
+
 ## 接入流程
 
 1. 新站先读 [部署说明](references/deployment.md)，在部署主机运行 `scripts/deploy.py setup --target /absolute/path/cuai-relay --admin-email owner@example.com`。脚本下载并校验绑定的正式运行包后启动本站，可重复运行以继续接入。已有站点可用 `scripts/sync.py preflight --target /absolute/path/cuai-relay` 做匿名探测，只有地址时用 `--local-url`。主站接口异常时按 [主站配置](references/cuai-main.md) 排查。
 2. 站主确认本站管理员协议，在 CUAI 网页注册或登录并本人完成验证。`setup` 使用本人短期会话完成账号授权，内部保存和复用同步凭据，不要求站主获取或填写授权编号。已有站点按 [授权与同步](references/sync-api.md) 接入。首次接入默认 `all_authorized`，每轮自动发现该账号当前有权使用的公开号池，并为每池创建或复用 CUAI API Key。已有 `enabled` 手选配置保留原范围；站主需要自动发现时才切换。
 3. 同步为站点配置 CUAI 连接，维护号池名称、模型目录并记录参考价变化。主站关闭或撤回权限时停用对应托管池；移除模型时从下游托管目录和路由移除。新池默认 `manual`，等待站主定价并手动启用。站主可按池选择 `follow_cuai_reference`；只有该模式才将参考价写入本站售价。跟随价已经包含 CUAI 展示倍率，本站销售倍率另行应用；同步保留本站倍率和手动停用。用 `usage` 查询 CUAI 逐笔实扣。
 4. `setup` 默认安装每 60 秒同步的 systemd 服务，需在部署主机以 root 运行。已有监督程序使用 `--no-auto-sync` 并持续运行 `watch`。本站管理员启用 MFA 时，由本人在交互终端运行 `scripts/sync.py local-login --target /absolute/path/cuai-relay` 并输入验证码。非交互环境可用 `--local-session-file` 导入本人提供的 `0600` 原生会话文件。后台复用原生 refresh token，轮换后原子保存。独立接入或更新脚本后运行 `install-service` 安装或更新同步服务。
+
+## 新增或删除号池没有同步
+
+先在部署主机运行新版 `scripts/sync.py once --target /absolute/path/cuai-relay`，查看 `selection_mode`、`changes` 和 `waiting_for_local_activation`。`all_authorized` 每轮发现未来新池；`enabled` 只同步原手选名单，不擅自扩大。新池已经发现但等待定价启用，与没有同步不同。成功完整快照中消失的池会停用其托管连接、清空托管模型目录，保留历史账单和本站价卡。
+
+安装 Skill 不会替换其他主机正在运行的同步器。更新部署主机上的 Skill 后运行 `install-service`，确认返回 `active: true` 和运行脚本摘要；不能只更新本机 Skill 就宣称所有下游已升级。授权失效、固定名单和服务日志排查见 [授权与同步](references/sync-api.md)，旧站切换自动发现见 [迁移说明](references/onboarding.md)。
 
 ## 验收
 

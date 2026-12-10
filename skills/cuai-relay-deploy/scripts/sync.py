@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 from urllib.parse import urlencode, urlsplit
@@ -1349,6 +1350,8 @@ def synchronize(target, local=None):
         snapshot = checked_catalog(client.call("GET", CATALOG_ROUTE))
         prices = checked_reference_prices(client.call("GET", REFERENCE_PRICES_ROUTE), snapshot)
         state, selected, sources, price_modes = prepare_snapshot(target, snapshot, state, selection)
+        if selection is None:
+            selection = read_selection_config(target, state)
         local = local or bound_local_client(target)
         at = dt.datetime.now(dt.timezone.utc)
         keys = {}
@@ -1358,6 +1361,7 @@ def synchronize(target, local=None):
         result = import_snapshot(target, snapshot, prices, local, at, state, selected, sources, keys, price_modes,
                                  pre_stopped=stopped)
         result["updated_groups"] += deselected_updates
+        result["selection_mode"] = selection.get("mode", "enabled")
         return result
 
 
@@ -1376,6 +1380,71 @@ def connect(target, session_file, days, session_kind=None, installation_name=Non
     return result
 
 
+def sync_service_unit(target, executable, interval, origin):
+    script = target / ".cuai-sync-runtime/scripts/sync.py"
+    # systemd uses its own argument parsing, so quote paths as JSON strings.
+    command = " ".join(json.dumps(v.replace("%", "%%"), ensure_ascii=False)
+                       for v in [executable, str(script), "watch", "--target", str(target), "--interval", str(interval)])
+    return (
+        "[Unit]\nDescription=CUAI authorized pool and price synchronization\nAfter=network-online.target\n"
+        "[Service]\nType=simple\nExecStart=" + command + "\nRestart=on-failure\nRestartSec=30\n"
+        "NoNewPrivileges=true\nPrivateTmp=true\nUMask=0077\nEnvironment=PYTHONUNBUFFERED=1\n"
+        + ("Environment=" + json.dumps("CUAI_LOCAL_URL=" + origin.replace("%", "%%"), ensure_ascii=False) + "\n"
+           if origin is not None else "")
+        + "[Install]\nWantedBy=multi-user.target\n"
+    )
+
+
+def check_existing_sync_service(target, path, service):
+    effective = subprocess.run(
+        ["systemctl", "show", service, "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"],
+        check=True, capture_output=True, text=True,
+    )
+    fields = dict(line.split("=", 1) for line in effective.stdout.splitlines() if "=" in line)
+    if not path.exists() and not path.is_symlink():
+        if (fields.get("LoadState") != "not-found" or fields.get("FragmentPath") != ""
+                or fields.get("DropInPaths") != ""):
+            raise RuntimeError("同名同步服务来自其他位置或附加配置，未覆盖脚本；请先核对。")
+        return
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("已有同步服务不是本工具生成的普通文件，请先核对。")
+    text = path.read_text()
+    commands = [line.removeprefix("ExecStart=") for line in text.splitlines() if line.startswith("ExecStart=")]
+    origins = [line.removeprefix("Environment=") for line in text.splitlines()
+               if line.startswith('Environment="CUAI_LOCAL_URL=')]
+    try:
+        if len(commands) != 1 or len(origins) > 1:
+            raise ValueError("ambiguous service")
+        decoder, values, rest = json.JSONDecoder(), [], commands[0]
+        while rest:
+            value, end = decoder.raw_decode(rest)
+            if not isinstance(value, str):
+                raise ValueError("invalid service argument")
+            values.append(value.replace("%%", "%"))
+            rest = rest[end:].lstrip()
+        executable, script, action, target_flag, old_target, interval_flag, interval = values
+        if (not Path(executable).is_absolute()
+                or re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", Path(executable).name) is None
+                or script != str(target / ".cuai-sync-runtime/scripts/sync.py")
+                or (action, target_flag, old_target, interval_flag) != ("watch", "--target", str(target), "--interval")
+                or not interval.isdigit() or not 10 <= int(interval) <= 3600):
+            raise ValueError("foreign service")
+        origin = json.loads(origins[0]).removeprefix("CUAI_LOCAL_URL=").replace("%%", "%") if origins else None
+        if origin is not None:
+            parts = urlsplit(origin)
+            if (not parts.hostname or parts.username is not None or parts.path not in {"", "/"}
+                    or parts.query or parts.fragment
+                    or not (parts.scheme == "https" or parts.scheme == "http" and is_loopback(parts.hostname))):
+                raise ValueError("invalid origin")
+        if text != sync_service_unit(target, executable, int(interval), origin):
+            raise ValueError("custom service")
+    except (ValueError, TypeError):
+        raise RuntimeError("已有同步服务包含其他命令或自定义配置，未覆盖脚本；请先核对。") from None
+    if (fields.get("LoadState") != "loaded"
+            or fields.get("FragmentPath") != str(path) or fields.get("DropInPaths") != ""):
+        raise RuntimeError("同步服务的实际来源或附加配置不同，未覆盖脚本；请先核对。")
+
+
 def install_service(target, interval):
     if os.geteuid() != 0 or not shutil.which("systemctl"):
         raise RuntimeError("后台自动同步需要在 Linux 主机以 root 运行 install-service；不会自动提权。")
@@ -1383,30 +1452,36 @@ def install_service(target, interval):
     if (not (target / AUTHORIZATION).is_file() or not state.is_file()
             or not json.loads(state.read_text()).get("last_success")):
         raise RuntimeError("请先成功执行 connect 或 once，再安装后台服务。")
+    name = "cuai-sync-" + hashlib.sha256(str(target).encode()).hexdigest()[:12]
+    service = name + ".service"
+    path = Path("/etc/systemd/system") / (name + ".service")
+    unit = sync_service_unit(target, sys.executable, interval, local_origin(target))
+    check_existing_sync_service(target, path, service)
     runtime = target / ".cuai-sync-runtime"
     scripts = runtime / "scripts"
     scripts.mkdir(parents=True, exist_ok=True)
-    for name in ["sync.py", "onboard.py", "deploy.py"]:
-        shutil.copy2(Path(__file__).parent / name, scripts / name)
-    name = "cuai-sync-" + hashlib.sha256(str(target).encode()).hexdigest()[:12]
-    # systemd uses its own argument parsing, so quote paths as JSON strings.
-    command = " ".join(json.dumps(v.replace("%", "%%"), ensure_ascii=False)
-                       for v in [sys.executable, str(scripts / "sync.py"), "watch", "--target", str(target), "--interval", str(interval)])
-    unit = (
-        "[Unit]\nDescription=CUAI authorized pool and price synchronization\nAfter=network-online.target\n"
-        "[Service]\nType=simple\nExecStart=" + command + "\nRestart=on-failure\nRestartSec=30\n"
-        "NoNewPrivileges=true\nPrivateTmp=true\nUMask=0077\nEnvironment=PYTHONUNBUFFERED=1\n"
-        "Environment=" + json.dumps("CUAI_LOCAL_URL=" + local_url(target).replace("%", "%%"), ensure_ascii=False) + "\n"
-        "[Install]\nWantedBy=multi-user.target\n"
-    )
-    path = Path("/etc/systemd/system") / (name + ".service")
-    if path.exists() and path.read_text() != unit:
-        raise RuntimeError("已有同名但内容不同的系统服务，请先核对。")
-    path.write_text(unit)
+    # Stage complete files before replacing the runtime used on the next restart.
+    with tempfile.TemporaryDirectory(prefix=".update-", dir=runtime) as staging:
+        staging = Path(staging)
+        for filename in ("sync.py", "onboard.py", "deploy.py"):
+            shutil.copy2(Path(__file__).parent / filename, staging / filename)
+        for filename in ("sync.py", "onboard.py", "deploy.py"):
+            os.replace(staging / filename, scripts / filename)
+    with tempfile.NamedTemporaryFile(mode="w", prefix=".cuai-sync-", dir=path.parent, delete=False) as output:
+        temporary_unit = Path(output.name)
+        output.write(unit)
+    try:
+        temporary_unit.chmod(0o644)
+        os.replace(temporary_unit, path)
+    finally:
+        temporary_unit.unlink(missing_ok=True)
     subprocess.run(["systemctl", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "enable", name + ".service"], check=True)
-    subprocess.run(["systemctl", "restart", name + ".service"], check=True)
-    return {"service": name + ".service", "interval_seconds": interval}
+    subprocess.run(["systemctl", "enable", service], check=True)
+    subprocess.run(["systemctl", "restart", service], check=True)
+    subprocess.run(["systemctl", "is-active", "--quiet", service], check=True)
+    return {"service": service, "interval_seconds": interval, "active": True,
+            "runtime_sha256": {filename: hashlib.sha256((scripts / filename).read_bytes()).hexdigest()
+                               for filename in ("sync.py", "onboard.py", "deploy.py")}}
 
 
 def main():

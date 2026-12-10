@@ -214,6 +214,7 @@ class SyncTests(unittest.TestCase):
     def test_automatic_selection_discovers_future_pool_and_never_duplicates_connections(self):
         self.auto_select()
         first, _ = self.run_remote_sync()
+        self.assertEqual(first["selection_mode"], "all_authorized")
         self.assertEqual(first["changes"]["new_pools"], [POOL])
         self.assertEqual(self.local.accounts[0]["status"], "inactive")
         self.assertEqual(self.local.accounts[0]["credentials"]["api_key"], MODEL_KEY)
@@ -367,6 +368,7 @@ class SyncTests(unittest.TestCase):
         self.initialize_public_catalog.reset_mock()
         result, remote = self.run_remote_sync()
         self.assertEqual(result["selected_groups"], [])
+        self.assertEqual(result["selection_mode"], "all_authorized")
         self.assertEqual(result["changes"]["removed_pools"], [POOL])
         self.assertEqual(result["changes"]["stopped_pools"], [POOL])
         self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("inactive", "inactive"))
@@ -516,6 +518,7 @@ class SyncTests(unittest.TestCase):
             ("GET", sync.CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE),
         ])
         self.assertEqual(result["selected_groups"], [])
+        self.assertEqual(result["selection_mode"], "enabled")
         self.assertEqual(self.local.writes, [])
         self.initialize_public_catalog.assert_not_called()
 

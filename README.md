@@ -2,9 +2,9 @@
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
-**Skill v1.3.0** 使用已审查的 **CUAI 专用 Sub2API 运行包 2.2.0**。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+**Skill v1.3.1** 使用已审查的 **CUAI 专用 Sub2API 运行包 2.2.0**。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
 
-Skill v1.3.0 继续下载存放在 v1.2.0 发布页的运行包 2.2.0；本次更新同步脚本，运行包和校验值保持不变。
+Skill v1.3.1 继续下载存放在 v1.2.0 发布页的运行包 2.2.0；本次修复旧同步服务升级被阻止的问题，运行包和校验值保持不变。
 
 ## 已实现的功能
 
@@ -19,6 +19,8 @@ Skill v1.3.0 继续下载存放在 v1.2.0 发布页的运行包 2.2.0；本次�
 
 这些功能通过 **Sub2API 后台接口 + 后台同步服务** 实现。首次 CUAI 登录在 CUAI 网页完成，再由部署程序读取本人短期会话；当前没有在 Sub2API 页面内新增 CUAI 登录或同步设置面板。
 
+同步仅限 **CUAI 已对外发布运营、当前启用且该账号有权使用** 的号池。`all_authorized` 不包含主站内部、未发布、隐藏、停用或已删除的池。
+
 ## 新站安装
 
 部署主机需要 Python 3.9+、Linux amd64、Docker Engine 和 Compose。默认自动同步使用 systemd，需要以 root 运行部署命令。
@@ -26,7 +28,7 @@ Skill v1.3.0 继续下载存放在 v1.2.0 发布页的运行包 2.2.0；本次�
 先在使用 Codex 的环境安装 Skill：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.3.0 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.3.1 --agent codex --scope user
 ```
 
 再在部署主机运行，将 `<skill-dir>` 换成 Skill 目录：
@@ -102,6 +104,8 @@ python3 <skill-dir>/scripts/sync.py once --target /opt/cuai-relay
 
 最近成功同步的参考报价和变更摘要保存在本站 `.cuai-sync-state.json`，与本站售价分开。主站网络故障或返回不完整目录时，程序明确报错，不把故障当成“全部关池”。主站成功返回完整目录后，已关闭或撤回权限的池会停用，已移除的模型会从托管目录和路由移除。
 
+`selection_mode` 为 `all_authorized` 才会发现未来新池；`enabled` 保持固定名单。新池出现在 `waiting_for_local_activation` 表示已经同步、等待本站定价启用。上游删除的池会停用，历史组记录与价卡仍保留。
+
 ## 已有站点升级
 
 - 已通过旧版 Skill 部署的站点可以更新 Skill 后继续使用运行包 2.2.0，无需因本次升级重启模型转发服务。
@@ -112,11 +116,12 @@ python3 <skill-dir>/scripts/sync.py once --target /opt/cuai-relay
 python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 ```
 
+- **只更新你电脑上的 Skill 不会升级远程站点。** 必须在部署主机使用新版脚本执行上述命令。成功返回 `active: true` 和运行脚本摘要；支持更新旧生成服务的 Python 路径、间隔和本站地址，自定义服务在覆盖脚本前报错。
 - 普通官方 Sub2API 需要先具备 CUAI 专用运行版的参考价、托管路由和状态接口，不能直接假定任意版本都兼容。迁移前保留原数据库、账单、价卡及连接映射，按 [旧站迁移](skills/cuai-relay-deploy/references/onboarding.md) 操作。
 
 ## 验证和文档
 
-v1.3.0 通过 113 项 Python 回归和真实临时 PostgreSQL 目录更新验证，覆盖自动发现、幂等建连、断链恢复、关池、删模型及本地定价保留。本次发布更新 Skill，继续使用先前已审查和验收的运行包；不代表已替每个下游完成生产接入或真实计费验收。
+v1.3.1 通过 123 项 Python 回归及 Linux systemd 单元静态检查，覆盖同步服务升级、自动发现、幂等建连、断链恢复、关池、删模型及本地定价保留。真实临时 PostgreSQL 目录更新验证见 v1.3.0 记录。本次继续使用先前已审查和验收的运行包，不代表已替每个下游完成生产接入或真实计费验收。
 
 - [Skill 入口](skills/cuai-relay-deploy/SKILL.md)
 - [账号授权、同步接口和实扣查询](skills/cuai-relay-deploy/references/sync-api.md)
