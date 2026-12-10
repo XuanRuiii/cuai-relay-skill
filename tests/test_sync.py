@@ -217,6 +217,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(first["selection_mode"], "all_authorized")
         self.assertEqual(first["changes"]["new_pools"], [POOL])
         self.assertEqual(self.local.accounts[0]["status"], "inactive")
+        self.assertEqual(self.local.accounts[0]["concurrency"], 9999)
         self.assertEqual(self.local.accounts[0]["credentials"]["api_key"], MODEL_KEY)
         self.activate_locally()
         self.run_remote_sync()
@@ -227,6 +228,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(second["changes"]["new_pools"], [SECOND])
         self.assertEqual(len(self.local.accounts), 2)
         self.assertEqual(self.local.accounts[1]["status"], "inactive")
+        self.assertEqual(self.local.accounts[1]["concurrency"], 9999)
         self.assertEqual(self.local.accounts[1]["credentials"]["api_key"], SECOND_KEY)
         self.assertEqual(json.loads((self.target / sync.STATE).read_text())["groups"][SECOND]["price_mode"], "manual")
         self.local.writes.clear()
@@ -236,6 +238,54 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(all(not entries for entries in unchanged["changes"].values()))
         self.assertEqual(self.local.groups[0]["model_pricing"][0]["input_price"], .00003)
         self.assertEqual((self.local.groups[0]["rate_multiplier"], self.local.groups[0]["basis_ratio"]), (1.8, 1.2))
+
+    def test_existing_managed_connection_concurrency_is_upgraded_without_changing_prices(self):
+        self.run_sync()
+        group = self.activate_locally()
+        self.run_sync()
+        account = self.local.accounts[0]
+        account["concurrency"] = 1
+        before_group = copy.deepcopy(group)
+        writes_before = len(self.local.writes)
+        self.run_sync()
+        self.assertEqual(account["concurrency"], 9999)
+        self.assertEqual(group, before_group)
+        changed = self.local.writes[writes_before:]
+        self.assertIn(("PUT", f"/api/v1/admin/accounts/{account['id']}", {"concurrency": 9999}), changed)
+        writes_after = len(self.local.writes)
+        self.run_sync()
+        self.assertEqual(len(self.local.writes), writes_after)
+
+    def test_concurrency_update_does_not_enable_manually_disabled_connection(self):
+        self.run_sync()
+        self.activate_locally()
+        self.run_sync()
+        account = self.local.accounts[0]
+        self.local.call("PUT", f"/api/v1/admin/accounts/{account['id']}",
+                        {"status": "inactive", "concurrency": 1})
+        self.run_sync()
+        self.assertEqual((account["concurrency"], account["status"]), (9999, "inactive"))
+
+    def test_concurrency_update_does_not_touch_unmanaged_connections(self):
+        self.run_sync()
+        other = {"id": 1000, "name": "local-account", "concurrency": 1, "status": "active"}
+        self.local.accounts.append(other)
+        self.run_sync()
+        self.assertEqual(other, {"id": 1000, "name": "local-account", "concurrency": 1, "status": "active"})
+
+    def test_unconfirmed_concurrency_update_fails(self):
+        self.run_sync()
+        self.local.accounts[0]["concurrency"] = 1
+        original_call = self.local.call
+
+        def ignore_concurrency(method, path, payload=None, idem=None):
+            if method == "PUT" and "/accounts/" in path and payload.get("concurrency") == 9999:
+                payload = {name: value for name, value in payload.items() if name != "concurrency"}
+            return original_call(method, path, payload, idem)
+
+        self.local.call = ignore_concurrency
+        with self.assertRaisesRegex(RuntimeError, "并发上限为 9999"):
+            self.run_sync()
 
     def test_new_connection_is_born_expired_then_atomically_paused_before_expiry_clear(self):
         self.run_sync()

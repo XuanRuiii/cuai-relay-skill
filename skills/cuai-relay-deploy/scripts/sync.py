@@ -33,6 +33,7 @@ USAGE_ROUTE = "/api/v2/relay/usage"
 STATUS_ROUTE = "/api/v2/relay/status"
 LOCAL_PRICING_ROUTE = "/api/v1/admin/relay/group-pricing"
 LOCAL_ROUTING_ROUTE = "/api/v1/admin/relay/group-routing"
+MANAGED_ACCOUNT_CONCURRENCY = 9999
 CATALOG_SETTING = "service_group_setting.catalog"
 SELECTION = "cuai-relay-pools.json"
 STATE = ".cuai-sync-state.json"
@@ -1053,7 +1054,7 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
             save_private(state_file, state)
             result = local.call("POST", "/api/v1/admin/accounts", {
                 "name": name, "platform": source["platform"], "type": "apikey", "credentials": credential,
-                "extra": extra, "group_ids": [group["id"]], "concurrency": 1, "priority": 1,
+                "extra": extra, "group_ids": [group["id"]], "concurrency": MANAGED_ACCOUNT_CONCURRENCY, "priority": 1,
                 "expires_at": 1, "auto_pause_on_expired": True,
             }, "relay-create-account-" + name)
             link["account_id"] = result["id"]
@@ -1099,6 +1100,8 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     desired.pop("cuai_upstream_cost_pricing", None)
     desired.pop("cuai_upstream_cost_metadata", None)
     updates = {}
+    if account.get("concurrency") != MANAGED_ACCOUNT_CONCURRENCY:
+        updates["concurrency"] = MANAGED_ACCOUNT_CONCURRENCY
     if existing != desired:
         updates["extra"] = desired
     if (link.get("key_fingerprint") != fingerprint or (account.get("credentials") or {}).get("base_url") != BASE
@@ -1109,6 +1112,8 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     if updates:
         account = update_local(local, "accounts", account, updates)
         accounts_by_id[account["id"]] = account
+    if account.get("concurrency") != MANAGED_ACCOUNT_CONCURRENCY:
+        raise RuntimeError("本站未确认 CUAI 托管连接的并发上限为 9999。")
     if not activate:
         if account["status"] != "inactive":
             account = update_local(local, "accounts", account, {"status": "inactive"})

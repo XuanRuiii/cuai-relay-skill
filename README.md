@@ -90,7 +90,9 @@ python3 <skill-dir>/scripts/sync.py watch --target /opt/cuai-relay
 python3 <skill-dir>/scripts/sync.py catalog --target /opt/cuai-relay
 ```
 
-CUAI 参考价已经包含 CUAI 展示倍率，本站销售倍率另行应用。CUAI 实际扣费通过 `usage` 查询，不能把公开参考价或历史消费总额当成实际采购单价。
+CUAI 参考价已经包含 CUAI 展示倍率，本站销售倍率另行应用。下游在 CUAI 的实际消费作为采购成本，站主自行设置售价和倍率，并在本站模型广场展示。
+
+每个 CUAI 号池对应的本站托管账号并发上限为 `9999`，升级后下次同步也会校正旧账号的并发上限。
 
 ## 同步结果
 
@@ -121,7 +123,7 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 
 ## 验证和文档
 
-v1.3.1 通过 123 项 Python 回归及 Linux systemd 单元静态检查，覆盖同步服务升级、自动发现、幂等建连、断链恢复、关池、删模型及本地定价保留。真实临时 PostgreSQL 目录更新验证见 v1.3.0 记录。本次继续使用先前已审查和验收的运行包，不代表已替每个下游完成生产接入或真实计费验收。
+v1.3.1 通过 127 项 Python 回归及 Linux systemd 单元静态检查，覆盖同步服务升级、托管账号并发 9999、自动发现、幂等建连、断链恢复、关池、删模型及本地定价保留。真实临时 PostgreSQL 目录更新验证见 v1.3.0 记录。本次继续使用先前已审查和验收的运行包，不代表已替每个下游完成生产接入或真实计费验收。
 
 - [Skill 入口](skills/cuai-relay-deploy/SKILL.md)
 - [账号授权、同步接口和实扣查询](skills/cuai-relay-deploy/references/sync-api.md)

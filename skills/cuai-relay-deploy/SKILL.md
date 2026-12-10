@@ -17,6 +17,8 @@ license: MIT
 3. 同步为站点配置 CUAI 连接，维护号池名称、模型目录并记录参考价变化。主站关闭或撤回权限时停用对应托管池；移除模型时从下游托管目录和路由移除。新池默认 `manual`，等待站主定价并手动启用。站主可按池选择 `follow_cuai_reference`；只有该模式才将参考价写入本站售价。跟随价已经包含 CUAI 展示倍率，本站销售倍率另行应用；同步保留本站倍率和手动停用。用 `usage` 查询 CUAI 逐笔实扣。
 4. `setup` 默认安装每 60 秒同步的 systemd 服务，需在部署主机以 root 运行。已有监督程序使用 `--no-auto-sync` 并持续运行 `watch`。本站管理员启用 MFA 时，由本人在交互终端运行 `scripts/sync.py local-login --target /absolute/path/cuai-relay` 并输入验证码。非交互环境可用 `--local-session-file` 导入本人提供的 `0600` 原生会话文件。后台复用原生 refresh token，轮换后原子保存。独立接入或更新脚本后运行 `install-service` 安装或更新同步服务。
 
+每个 CUAI 号池对应的本站托管账号并发上限统一为 `9999`；新建时写入，已有托管账号在下次同步时校正并核对保存结果。下游在 CUAI 的实际消费作为采购成本，站主自行设置售价和倍率，并在本站模型广场展示。
+
 ## 新增或删除号池没有同步
 
 先在部署主机运行新版 `scripts/sync.py once --target /absolute/path/cuai-relay`，查看 `selection_mode`、`changes` 和 `waiting_for_local_activation`。`all_authorized` 每轮发现未来新池；`enabled` 只同步原手选名单，不擅自扩大。新池已经发现但等待定价启用，与没有同步不同。成功完整快照中消失的池会停用其托管连接、清空托管模型目录，保留历史账单和本站价卡。
