@@ -27,4 +27,4 @@ def save_private(path, data):
 
 
 if __name__ == "__main__":
-    raise SystemExit("旧版全量开户入口已停用。请使用 sync.py catalog 及显式号池选择。")
+    raise SystemExit("旧版全量开户入口已停用。请使用 sync.py connect 接入账号，默认自动发现已发布且获授权的号池。")

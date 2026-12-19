@@ -190,6 +190,9 @@ def prepare_new(target, email, port, bind, archive, sha256):
         marker = {"release_sha256": sha256, "project_name": "cuai-" + slug + "-" + suffix,
                   "local_archive_verified": True}
         (folder / MARKER).write_text(json.dumps(marker, indent=2) + "\n")
+        (folder / "cuai-relay-pools.json").write_text(json.dumps({
+            "mode": "all_authorized", "excluded": [], "price_modes": {},
+        }, indent=2) + "\n")
         folder.rename(target)
     return marker, values
 
@@ -243,14 +246,18 @@ def main():
     p.add_argument("--health-timeout", type=int, default=120)
     p.add_argument("--session-file", type=Path, help="private CUAI login session file for setup")
     p.add_argument("--session-kind", choices=["browser", "native"])
-    p.add_argument("--auto-sync", action="store_true", help="enable 60-second systemd sync after setup")
+    sync_options = p.add_mutually_exclusive_group()
+    sync_options.add_argument("--auto-sync", dest="auto_sync", action="store_true", default=None,
+                              help="enable 60-second systemd sync after setup (default)")
+    sync_options.add_argument("--no-auto-sync", dest="auto_sync", action="store_false",
+                              help="use an existing supervisor for sync.py watch instead of systemd")
     a = p.parse_args()
     if a.health_timeout < 1:
         p.error("--health-timeout must be positive")
     if a.action in {"doctor", "status"} and (a.archive is not None or a.sha256 is not None):
         p.error("--archive and --sha256 are supported only by prepare, deploy and setup")
-    if a.action != "setup" and (a.session_file or a.session_kind or a.auto_sync):
-        p.error("--session-file, --session-kind and --auto-sync require setup")
+    if a.action != "setup" and (a.session_file or a.session_kind or a.auto_sync is not None):
+        p.error("--session-file, --session-kind and auto-sync options require setup")
     if a.action == "setup" and sys.version_info < (3, 9):
         p.error("setup 需要 Python 3.9 或更高版本")
     start = a.action in {"deploy", "setup"}
@@ -295,8 +302,10 @@ def main():
             try:
                 result["sync"] = connect(target, a.session_file, 365, session_kind=a.session_kind)
                 result["catalog"] = catalog(target)
-                if a.auto_sync:
+                if a.auto_sync is not False:
                     result["auto_sync"] = install_service(target, 60)
+                else:
+                    result["auto_sync"] = {"installed": False, "requires_external_supervisor": True}
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
                 raise RuntimeError("本站已保留，一键配置未完成。解决问题后重复运行 setup。原因：" + str(error)) from None
         print(json.dumps(result, ensure_ascii=False))

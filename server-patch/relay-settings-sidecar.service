@@ -1,0 +1,28 @@
+[Unit]
+Description=CUAI public relay group settings bridge
+Wants=network-online.target
+After=network-online.target postgresql.service redis-server.service cuai-sub2.service
+
+[Service]
+Type=simple
+User=liuxuanrui
+Group=liuxuanrui
+WorkingDirectory=/home/liuxuanrui/cuai-sub2-candidate
+EnvironmentFile=/home/liuxuanrui/cuai-sub2-candidate/candidate.env
+Environment=RELAY_SETTINGS_LISTEN_HOST=127.0.0.1
+Environment=RELAY_SETTINGS_LISTEN_PORT=3117
+Environment=RELAY_SETTINGS_LOCAL_ORIGIN=http://127.0.0.1:3105
+Environment=RELAY_SETTINGS_UPSTREAM_HOST=cuai.de5.net
+ExecStart=/usr/bin/python3 /home/liuxuanrui/cuai-sub2-candidate/relay-settings-sidecar.py
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/liuxuanrui/cuai-sub2-candidate
+
+[Install]
+WantedBy=multi-user.target

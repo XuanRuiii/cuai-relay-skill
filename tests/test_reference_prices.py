@@ -68,7 +68,7 @@ class ReferencePriceTests(unittest.TestCase):
         self.prices["groups"][0]["models"][0]["reference_price"] = copy.deepcopy(TOKEN_PRICE)
         self.local = PriceAPI()
         self.at = dt.datetime(2026, 12, 4, tzinfo=dt.timezone.utc)
-        self.select()
+        self.select("follow_cuai_reference")
         catalog = patch.object(sync, "initialize_public_catalog", return_value=set())
         catalog.start()
         self.addCleanup(catalog.stop)
@@ -100,6 +100,59 @@ class ReferencePriceTests(unittest.TestCase):
         self.run_sync()
         self.assertEqual(self.local.writes, [])
 
+    def test_case_variant_with_unpublished_price_does_not_block_the_quoted_model(self):
+        self.catalog["groups"][0]["models"].insert(0, {"name": "Model-A"})
+        self.prices["groups"][0]["models"].insert(0, {"name": "Model-A", "reference_price": None})
+        result = self.run_sync()
+        group = self.local.groups[0]
+        self.assertEqual(group["model_allowlist"]["models"], ["model-a"])
+        self.assertEqual(group["model_pricing"][0]["models"], ["model-a"])
+        self.assertEqual(self.local.accounts[0]["extra"]["cuai_models"], ["model-a"])
+        self.assertIn({"group_id": POOL, "model": "Model-A", "dimensions": ["all"]},
+                      result["unpublished_price_dimensions"])
+        self.assertEqual(result["unmapped_reference_models"], [])
+
+    def test_case_variants_at_same_price_preserve_existing_model_and_sync_without_writes(self):
+        self.run_sync()
+        case_variant_quote = copy.deepcopy(TOKEN_PRICE)
+        case_variant_quote["display_multiplier"] = 3
+        self.catalog["groups"][0]["models"].insert(0, {"name": "Model-A"})
+        self.prices["groups"][0]["models"].insert(0, {
+            "name": "Model-A", "reference_price": case_variant_quote,
+        })
+        self.local.writes.clear()
+        self.run_sync()
+        self.assertEqual(self.local.writes, [])
+        group = self.local.groups[0]
+        self.assertEqual(group["model_allowlist"]["models"], ["model-a"])
+        self.assertEqual([card["models"] for card in group["model_pricing"]], [["model-a"]])
+        self.assertEqual(self.local.accounts[0]["extra"]["cuai_models"], ["model-a"])
+
+    def test_case_aliases_at_different_prices_skip_only_that_model_family(self):
+        self.catalog["groups"][0] = public_pool(models=("Model-A", "model-a", "model-b"))
+        self.prices = reference_prices(self.catalog)
+        case_variant_quote = copy.deepcopy(TOKEN_PRICE)
+        case_variant_quote["token_tiers"][0]["input_price"] = 30
+        for item, price in zip(self.prices["groups"][0]["models"], (case_variant_quote, TOKEN_PRICE, TOKEN_PRICE)):
+            item["reference_price"] = price
+        result = self.run_sync()
+        group = self.local.groups[0]
+        self.assertEqual(group["model_allowlist"]["models"], ["model-b"])
+        self.assertEqual([card["models"] for card in group["model_pricing"]], [["model-b"]])
+        self.assertEqual(result["unmapped_reference_models"],
+                         [{"group_id": POOL, "model": "Model-A"}, {"group_id": POOL, "model": "model-a"}])
+
+    def test_manual_price_keeps_its_exact_spelling_when_case_variants_appear(self):
+        self.select("manual")
+        self.run_sync()
+        group = self.local.groups[0]
+        group["model_pricing"] = [{"models": ["model-a"], "input_price": .2, "output_price": .4}]
+        self.catalog["groups"][0]["models"].insert(0, {"name": "Model-A"})
+        self.prices["groups"][0]["models"].insert(0, {"name": "Model-A", "reference_price": None})
+        self.run_sync()
+        self.assertEqual(group["model_allowlist"]["models"], ["model-a"])
+        self.assertEqual(group["model_pricing"][0]["input_price"], .2)
+
     def test_reference_changes_preserve_owner_multipliers_and_activation(self):
         self.run_sync()
         group = self.local.groups[0]
@@ -117,6 +170,25 @@ class ReferencePriceTests(unittest.TestCase):
         self.assertNotIn("ratio", update)
         self.assertNotIn("basis_ratio", update)
         self.assertNotIn("rate_multiplier", update)
+
+    def test_reference_change_is_reported_and_persisted_without_overwriting_manual_prices(self):
+        self.select("manual")
+        self.run_sync()
+        group = self.local.groups[0]
+        group.update(status="active", rate_multiplier=1.8, basis_ratio=1.3,
+                     model_pricing=[{"models": ["model-a"], "input_price": .2, "output_price": .4}])
+        self.run_sync()
+        self.prices["groups"][0]["models"][0]["reference_price"]["token_tiers"][0]["input_price"] = 30
+        result = self.run_sync()
+        self.assertEqual(result["changes"]["reference_price_changes"],
+                         [{"group_id": POOL, "models": ["model-a"]}])
+        self.assertEqual(group["model_pricing"][0]["input_price"], .2)
+        self.assertEqual((group["rate_multiplier"], group["basis_ratio"]), (1.8, 1.3))
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertEqual(state["last_changes"], result["changes"])
+        self.assertEqual(state["upstream_observed"][POOL]["reference_prices"]["model-a"],
+                         self.prices["groups"][0]["models"][0]["reference_price"])
+        self.assertEqual(self.run_sync()["changes"]["reference_price_changes"], [])
 
     def test_existing_pool_without_mode_preserves_its_manual_price(self):
         self.select("manual")
@@ -324,7 +396,8 @@ class ReferencePriceTests(unittest.TestCase):
         result = self.run_sync()
         self.assertEqual(result["waiting_for_local_activation"], [POOL])
         self.assertEqual(self.local.groups[0]["status"], "inactive")
-        self.assertEqual(self.local.accounts, [])
+        self.assertEqual(len(self.local.accounts), 1)
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
         self.assertFalse(any(path == sync.LOCAL_PRICING_ROUTE for _, path, _ in self.local.writes))
 
 

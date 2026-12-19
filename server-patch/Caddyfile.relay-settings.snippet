@@ -1,0 +1,9 @@
+# Add this block inside the existing CUAI site block.
+@cuai_relay_settings path /api/v2/relay/group-settings
+handle @cuai_relay_settings {
+	reverse_proxy 127.0.0.1:3117 {
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Real-IP {client_ip}
+		header_up CF-Connecting-IP {client_ip}
+	}
+}

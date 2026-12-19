@@ -1,4 +1,4 @@
 interface:
   display_name: "CUAI 下游中转站"
-  short_description: "部署或接入 CUAI 专用下游，自选服务号池、自定售价、查询实际支出"
-  default_prompt: "用 $cuai-relay-deploy 检查本站能否接入 CUAI，列出我可以选择的号池。"
+  short_description: "通过 CUAI 账号自动建 Key、同步号池与模型，保留本站定价和启停"
+  default_prompt: "用 $cuai-relay-deploy 接入我的 CUAI 账号，自动同步授权号池、模型和参考价，保留本站定价与启停。"
