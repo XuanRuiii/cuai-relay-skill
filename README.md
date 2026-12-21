@@ -2,11 +2,11 @@
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
-**Skill v1.4.0** 使用已审查的 **CUAI 专用 Sub2API 运行包 2.2.0**。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+**Skill v1.5.0** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
 
-Skill v1.4.0 继续下载存放在 v1.2.0 发布页的运行包 2.2.0；本次加入公开号池设置同步和 CUAI 独立设置 sidecar，运行包和校验值保持不变。
+旧 2.2.0 站点需要先备份、停写并迁移账本，再升级运行包和同步器。只安装新版 Skill 不会替远程站点完成迁移；新版同步器会拒绝向旧美元运行版导入人民币价卡。
 
-当前工作树新增公开模型能力同步，仍绑定 2.2.0。该旧运行包会忽略 `persistent`，且不把最大输出 Token 带到客户端目录；更新 Skill 不等于更新运行包。完整覆盖范围与保留规则见 [参数覆盖与运行版兼容](skills/cuai-relay-deploy/references/sync-api.md#参数覆盖与运行版兼容)。
+本版同步公开推理档位、上下文和最大输出上限，运行包保留 `persistent` 并向客户端目录提供输出上限。同步只使用公开能力，不携带 CUAI 内部供应商 URL、Key 或采购倍率。覆盖范围与保留规则见 [参数覆盖与运行版兼容](skills/cuai-relay-deploy/references/sync-api.md#参数覆盖与运行版兼容)。
 
 2026-12-19 v1.4.0 补齐了撤池后的模型目录清理、托管连接默认透传与换 Key 时的配置保留，新增 `follow-all`、`follow-new` 命令，并同步 CUAI 对外公开的分组设置。
 
@@ -32,7 +32,7 @@ Skill v1.4.0 继续下载存放在 v1.2.0 发布页的运行包 2.2.0；本次�
 先在使用 Codex 的环境安装 Skill：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.4.0 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.0 --agent codex --scope user
 ```
 
 再在部署主机运行，将 `<skill-dir>` 换成 Skill 目录：
@@ -132,9 +132,9 @@ python3 <skill-dir>/scripts/sync.py follow-new --target /opt/cuai-relay
 
 ## 已有站点升级
 
-- 已通过旧版 Skill 部署的站点可以更新 Skill 后继续使用运行包 2.2.0，无需因本次升级重启模型转发服务。
+- 旧 2.2.0 使用美元账本。按[人民币升级步骤](skills/cuai-relay-deploy/references/cny-upgrade.md)先备份、排空请求并停写，使用站主明确指定的正汇率迁移余额、售价和历史费用，再换成 2.3.0-cny1。倍率、Token 和已是人民币的实付金额不换算。不要用 `setup` 覆盖旧目录或创建新数据库代替迁移。
 - 原有 `enabled` 手选号池配置保持原范围，不会因升级自动扩大。需要纳入当前全部公开授权池时执行 `follow-all`；只跟随未来新增池时执行 `follow-new`。
-- 先运行 `once` 核对结果，再运行以下命令更新后台同步脚本：
+- 本站确认 `ledger_currency=CNY`、`ledger_epoch=cny-v1` 且主站人民币接口就绪后，运行 `once` 核对结果，再运行以下命令更新后台同步脚本：
 
 ```sh
 python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
@@ -145,7 +145,7 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 
 ## 验证和文档
 
-v1.4.0 通过 158 项 Python 回归及 Linux systemd 单元静态检查，覆盖公开设置同步、同步服务升级、托管账号并发 9999、自动发现、幂等建连、断链恢复、关池、删模型及本地定价保留。真实临时 PostgreSQL 目录更新验证见 v1.3.0 记录。本次继续使用先前已审查和验收的运行包，不代表已替每个下游完成生产接入或真实计费验收。
+v1.5.0 通过 170 项 Python 回归，包含人民币协议、旧运行版拒绝、公开能力、价格同步与站主设置保留。运行包在 HPC 隔离 PostgreSQL、Redis 和合成上游验证新装、迁移及普通/流式人民币扣费。具体计数和实测范围见[验证记录](VALIDATION.md)。发布运行包不代表任何远程下游已完成升级。
 
 - [Skill 入口](skills/cuai-relay-deploy/SKILL.md)
 - [账号授权、同步接口和实扣查询](skills/cuai-relay-deploy/references/sync-api.md)

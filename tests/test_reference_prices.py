@@ -12,7 +12,7 @@ import sync
 
 
 TOKEN_PRICE = {
-    "currency": "USD", "billing_mode": "token", "price_unit": "million_tokens",
+    "currency": "CNY", "billing_mode": "token", "price_unit": "million_tokens",
     "display_multiplier": 2,
     "token_tiers": [{"name": "standard", "input_price": 20, "output_price": 40,
                      "cache_read_price": 2, "cache_write_price": 25, "cache_write_1h_price": 40}],
@@ -295,7 +295,7 @@ class ReferencePriceTests(unittest.TestCase):
         self.assertEqual(card["intervals"][1]["min_tokens"], 200000)
         for mode, unit in [("image", "image"), ("per_request", "request"), ("video", "second")]:
             model["reference_price"] = {
-                "currency": "USD", "billing_mode": mode, "price_unit": unit,
+                "currency": "CNY", "billing_mode": mode, "price_unit": unit,
                 "default_request_price": .12,
                 "request_tiers": [{"name": "standard", "price": .12}],
             }
@@ -381,7 +381,7 @@ class ReferencePriceTests(unittest.TestCase):
         group["status"] = "active"
         original = copy.deepcopy(group["model_pricing"])
         self.prices["groups"][0]["models"][0]["reference_price"] = {
-            "currency": "USD", "billing_mode": "image", "price_unit": "image",
+            "currency": "CNY", "billing_mode": "image", "price_unit": "image",
             "request_tiers": [{"name": "计量价阶", "price": .2}],
         }
         self.local.writes.clear()

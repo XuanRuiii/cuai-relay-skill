@@ -36,6 +36,8 @@ STATUS_ROUTE = "/api/v2/relay/status"
 LOCAL_PRICING_ROUTE = "/api/v1/admin/relay/group-pricing"
 LOCAL_ROUTING_ROUTE = "/api/v1/admin/relay/group-routing"
 MANAGED_ACCOUNT_CONCURRENCY = 9999
+LEDGER_CURRENCY = "CNY"
+LEDGER_EPOCH = "cny-v1"
 SENSITIVE_CREDENTIAL_KEYS = {
     "access_token", "refresh_token", "id_token", "agent_private_key", "api_key", "session_key", "cookie",
     "password", "sso_token", "sso", "sso-rw", "clearTextPassword", "aws_secret_access_key",
@@ -475,7 +477,7 @@ def checked_reference_prices(snapshot, catalog_snapshot):
             optional = {"display_multiplier", "token_tiers", "request_tiers", "time_pricing",
                         "image_input_price", "image_output_price", "default_request_price"}
             if (not isinstance(price, dict) or not fields <= price.keys() <= fields | optional
-                    or price["currency"] != "USD"):
+                    or price["currency"] != LEDGER_CURRENCY):
                 raise ValueError("CUAI 公开报价包含未支持的字段或币种。")
             mode = price["billing_mode"]
             if not isinstance(mode, str):
@@ -685,7 +687,8 @@ def relay_client(target):
 def catalog(target):
     client = relay_client(target)
     snapshot = catalog_snapshot(client)
-    prices = checked_reference_prices(client.call("GET", REFERENCE_PRICES_ROUTE), snapshot)
+    prices = checked_reference_prices(
+        client.call("GET", REFERENCE_PRICES_ROUTE + "?currency=" + LEDGER_CURRENCY), snapshot)
     return {"revision": snapshot["revision"], "groups": snapshot["groups"],
             "reference_prices": prices["groups"], "reference_revision": prices["revision"]}
 
@@ -703,14 +706,15 @@ def usage(target, pool_id, request_id=None, page=1, *, include_token_counts=Fals
             or request_id is not None and (not isinstance(request_id, str)
                 or not REQUEST_ID.fullmatch(request_id) or HOST_TEXT.search(request_id))):
         raise ValueError("CUAI 公开号池 ID、请求 ID 或页码无效。")
-    query = {"group_id": pool_id, "page": page}
+    bound_local_client(target)
+    query = {"group_id": pool_id, "page": page, "currency": LEDGER_CURRENCY}
     if request_id is not None:
         query["request_id"] = request_id
     if include_token_counts:
         query["include_token_counts"] = "true"
     result = relay_client(target).call("GET", USAGE_ROUTE + "?" + urlencode(query))
-    if not isinstance(result, dict) or result.get("currency") != "USD" or not isinstance(result.get("data"), list):
-        raise ValueError("CUAI 未返回 USD 实扣账单。")
+    if not isinstance(result, dict) or result.get("currency") != LEDGER_CURRENCY or not isinstance(result.get("data"), list):
+        raise ValueError("CUAI 未返回人民币实扣账单，未进行币种换算。")
     fields = ("request_id", "created_at", "actual_cost")
     cache_fields = ("cache_read_tokens", "cache_creation_tokens")
     if include_token_counts:
@@ -737,7 +741,7 @@ def usage(target, pool_id, request_id=None, page=1, *, include_token_counts=Fals
             paging[field] = result[field]
     if include_token_counts:
         paging["includes_cache_token_counts"] = True
-    return {"currency": "USD", "data": records, **paging}
+    return {"currency": LEDGER_CURRENCY, "data": records, **paging}
 
 
 def local_url(target):
@@ -900,7 +904,20 @@ def bound_local_client(target):
     profile = local.call("GET", STATUS_ROUTE)
     if not isinstance(profile, dict) or profile.get("cuai_only") is not True:
         raise ValueError("本站未确认强制只连接 CUAI，请使用经过审查的 CUAI 专用运行包。")
+    checked_native_cny_ledger(profile)
     return local
+
+
+def checked_native_cny_ledger(profile):
+    if (not isinstance(profile, dict) or profile.get("cuai_only") is not True
+            or profile.get("ledger_currency") != LEDGER_CURRENCY
+            or profile.get("ledger_epoch") != LEDGER_EPOCH):
+        raise ValueError("本站尚未确认人民币账本迁移完成；旧 USD 运行版不能导入 CNY 价卡。请先升级并迁移本站。")
+    return profile
+
+
+def require_native_cny_ledger(local):
+    return checked_native_cny_ledger(local.call("GET", STATUS_ROUTE))
 
 
 def read_sync_state(target):
@@ -1642,6 +1659,10 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
         raise ValueError("follow-all 和 follow-new 不能同时使用。")
     with (target / ".cuai-sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if local is None:
+            local = bound_local_client(target)
+        else:
+            require_native_cny_ledger(local)
         state = read_sync_state(target)
         selection = None
         remote = None
@@ -1658,7 +1679,7 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
             remote = relay_client(target)
             prefetched_snapshot = catalog_snapshot(remote)
             prefetched_prices = checked_reference_prices(
-                remote.call("GET", REFERENCE_PRICES_ROUTE), prefetched_snapshot)
+                remote.call("GET", REFERENCE_PRICES_ROUTE + "?currency=" + LEDGER_CURRENCY), prefetched_snapshot)
             visible = {group["id"] for group in prefetched_snapshot["groups"]}
             if previous.get("mode") == "all_authorized":
                 excluded = list(previous["excluded"])
@@ -1687,7 +1708,7 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
         client = remote or relay_client(target)
         snapshot = prefetched_snapshot or catalog_snapshot(client)
         prices = prefetched_prices or checked_reference_prices(
-            client.call("GET", REFERENCE_PRICES_ROUTE), snapshot)
+            client.call("GET", REFERENCE_PRICES_ROUTE + "?currency=" + LEDGER_CURRENCY), snapshot)
         state, selected, sources, price_modes = prepare_snapshot(target, snapshot, state, selection)
         if selection is None:
             selection = read_selection_config(target, state)

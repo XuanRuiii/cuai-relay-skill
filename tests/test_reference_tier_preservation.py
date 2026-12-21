@@ -11,7 +11,7 @@ class TokenTierPreservationTests(unittest.TestCase):
                    "revision": "catalog-1", "groups": [pool]}
         prices = reference_prices(catalog)
         prices["groups"][0]["models"][0]["reference_price"] = {
-            "currency": "USD", "billing_mode": "token", "price_unit": "million_tokens",
+            "currency": "CNY", "billing_mode": "token", "price_unit": "million_tokens",
             "token_tiers": [
                 {"name": "renamed", "max_context_inclusive": 100,
                  "input_price": 20, "output_price": 40, "cache_write_price": 3},

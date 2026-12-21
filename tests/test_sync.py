@@ -15,6 +15,7 @@ MODEL_KEY = "sk-" + "a" * 64
 SECOND_KEY = "sk-" + "b" * 64
 THIRD = "svc_" + "c" * 24
 THIRD_KEY = "sk-" + "d" * 64
+NATIVE_STATUS = {"cuai_only": True, "ledger_currency": "CNY", "ledger_epoch": "cny-v1"}
 SYNC_TOKEN = "cuai_sync_" + "c" * 64
 POOL = "svc_" + "a" * 24
 SECOND = "svc_" + "b" * 24
@@ -54,6 +55,8 @@ class LocalAPI:
         return copy.deepcopy(self.groups if path.endswith("groups") else self.accounts)
 
     def call(self, method, path, payload=None, idem=None):
+        if method == "GET" and path == sync.STATUS_ROUTE:
+            return copy.deepcopy(NATIVE_STATUS)
         if method == "PATCH" and path == sync.LOCAL_ROUTING_ROUTE:
             self.writes.append((method, path, copy.deepcopy(payload)))
             group = next(item for item in self.groups if item["id"] == payload["group_id"])
@@ -248,7 +251,7 @@ class SyncTests(unittest.TestCase):
     def test_connect_reuses_saved_authorization(self):
         self.authorize_fixture()
         local = Mock()
-        local.call.return_value = {"cuai_only": True}
+        local.call.return_value = copy.deepcopy(NATIVE_STATUS)
         with patch.object(sync, "preflight"), patch.object(sync, "local_client", return_value=local), \
                 patch.object(sync, "authorize") as authorize, \
                 patch.object(sync, "synchronize", return_value={"updated_groups": 0}) as synchronize:
@@ -479,7 +482,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("inactive", "inactive"))
         self.assertEqual(self.initialize_public_catalog.call_args.args[2], {group["id"]: None})
         self.assertEqual([call.args for call in remote.call.call_args_list],
-                         [("GET", sync.CAPABILITY_CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE)])
+                         [("GET", sync.CAPABILITY_CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE + "?currency=CNY")])
         self.assertEqual(len(self.local.accounts), 1)
 
     def test_automatic_exclusion_stops_only_excluded_pool_before_upstream_failure(self):
@@ -546,11 +549,13 @@ class SyncTests(unittest.TestCase):
         self.authorize_fixture()
         remote = Mock()
         remote.call.return_value = {**self.snapshot, "schema_version": 1, "currency": "USD"}
-        with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client") as local:
+        with patch.object(sync, "Client", return_value=remote), \
+                patch.object(sync, "bound_local_client", return_value=self.local) as local:
             with self.assertRaisesRegex(ValueError, "v2 公开目录"):
                 sync.synchronize(self.target)
         remote.call.assert_called_once_with("GET", sync.CAPABILITY_CATALOG_ROUTE)
-        local.assert_not_called()
+        local.assert_called_once_with(self.target)
+        self.assertEqual(self.local.writes, [])
         self.assertFalse((self.target / sync.STATE).exists())
 
     def test_manually_installed_site_needs_no_database_secrets(self):
@@ -620,7 +625,7 @@ class SyncTests(unittest.TestCase):
         with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client", return_value=self.local):
             result = sync.synchronize(self.target)
         self.assertEqual([call.args for call in remote.call.call_args_list], [
-            ("GET", sync.CAPABILITY_CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE),
+            ("GET", sync.CAPABILITY_CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE + "?currency=CNY"),
         ])
         self.assertEqual(result["selected_groups"], [])
         self.assertEqual(result["selection_mode"], "enabled")
@@ -961,14 +966,15 @@ class SyncTests(unittest.TestCase):
         remote = Mock()
         record = {"request_id": "client:req_17", "created_at": "2026-12-03T17:30:00Z", "actual_cost": .002}
         withheld = {"request_id": "", "created_at": "2026-12-03T17:31:00Z", "actual_cost": .003}
-        remote.call.return_value = {"currency": "USD", "data": [
+        remote.call.return_value = {"currency": "CNY", "data": [
             {**record, "source_url": PRIVATE_FIXTURE_URL, "unit_prices": {"input_price": .003}},
             withheld,
         ], "page": 2, "total": 26}
-        with patch.object(sync, "Client", return_value=remote):
+        with patch.object(sync, "Client", return_value=remote), \
+                patch.object(sync, "bound_local_client", return_value=self.local):
             self.assertEqual(sync.usage(self.target, POOL, "client:req_17", 2),
-                             {"currency": "USD", "data": [record, withheld], "page": 2, "total": 26})
-        remote.call.assert_called_once_with("GET", f"{sync.USAGE_ROUTE}?group_id={POOL}&page=2&request_id=client%3Areq_17")
+                             {"currency": "CNY", "data": [record, withheld], "page": 2, "total": 26})
+        remote.call.assert_called_once_with("GET", f"{sync.USAGE_ROUTE}?group_id={POOL}&page=2&currency=CNY&request_id=client%3Areq_17")
 
     def test_usage_adds_only_validated_cache_counts_when_requested(self):
         self.authorize_fixture()
@@ -976,25 +982,27 @@ class SyncTests(unittest.TestCase):
         row = {"request_id": "client:req_17", "created_at": "2026-12-03T17:30:00Z", "actual_cost": .002,
                "cache_read_tokens": 1024, "cache_creation_tokens": 0}
         remote.call.return_value = {
-            "currency": "USD", "data": [{**row, "source_url": PRIVATE_FIXTURE_URL, "output_tokens": 16}],
+            "currency": "CNY", "data": [{**row, "source_url": PRIVATE_FIXTURE_URL, "output_tokens": 16}],
             "includes_cache_token_counts": True, "page": 1,
         }
-        with patch.object(sync, "Client", return_value=remote):
+        with patch.object(sync, "Client", return_value=remote), \
+                patch.object(sync, "bound_local_client", return_value=self.local):
             self.assertEqual(sync.usage(self.target, POOL, "client:req_17", include_token_counts=True), {
-                "currency": "USD", "data": [row], "page": 1, "includes_cache_token_counts": True,
+                "currency": "CNY", "data": [row], "page": 1, "includes_cache_token_counts": True,
             })
             remote.call.assert_called_once_with(
-                "GET", f"{sync.USAGE_ROUTE}?group_id={POOL}&page=1&request_id=client%3Areq_17&include_token_counts=true")
+                "GET", f"{sync.USAGE_ROUTE}?group_id={POOL}&page=1&currency=CNY&request_id=client%3Areq_17&include_token_counts=true")
             self.assertEqual(sync.usage(self.target, POOL), {
-                "currency": "USD", "data": [{key: row[key] for key in ("request_id", "created_at", "actual_cost")}],
+                "currency": "CNY", "data": [{key: row[key] for key in ("request_id", "created_at", "actual_cost")}],
                 "page": 1,
             })
 
     def test_usage_cache_counts_require_server_confirmation_and_both_row_counts(self):
         self.authorize_fixture()
         remote = Mock()
-        result = {"currency": "USD", "data": []}
-        with patch.object(sync, "Client", return_value=remote):
+        result = {"currency": "CNY", "data": []}
+        with patch.object(sync, "Client", return_value=remote), \
+                patch.object(sync, "bound_local_client", return_value=self.local):
             remote.call.return_value = result
             with self.assertRaisesRegex(ValueError, "未确认"):
                 sync.usage(self.target, POOL, include_token_counts=True)

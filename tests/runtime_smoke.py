@@ -154,7 +154,7 @@ def verify_reference_pricing(target, base, token):
         local, latest,
         {"platform": "openai"},
         {"models": [{"name": "runtime-price-model", "reference_price": {
-            "currency": "USD", "billing_mode": "token", "price_unit": "million_tokens",
+            "currency": "CNY", "billing_mode": "token", "price_unit": "million_tokens",
             "token_tiers": [{"name": "standard", "input_price": 8.0, "output_price": 12.0}],
         }}]},
     )
@@ -337,7 +337,7 @@ def main():
                 token,
                 {"language": "en", "phrase": compliance["ack_phrase_en"]},
             )
-        if api(base, "GET", "/api/v2/relay/status", token) != {"cuai_only": True}:
+        if api(base, "GET", "/api/v2/relay/status", token) != {"cuai_only": True, "ledger_currency": "CNY", "ledger_epoch": "cny-v1"}:
             raise RuntimeError("Runtime is missing its CUAI-only policy")
         checks.append("authenticated_cuai_only_policy")
         reference_pricing = verify_reference_pricing(target, base, token)

@@ -274,7 +274,7 @@ class PoolLifecycleTests(TestCase):
         self.assertEqual(len(self.local.groups), 1)
         self.assertEqual([call.args for call in remote.call.call_args_list], [
             ("GET", sync.CAPABILITY_CATALOG_ROUTE),
-            ("GET", sync.REFERENCE_PRICES_ROUTE),
+            ("GET", sync.REFERENCE_PRICES_ROUTE + "?currency=CNY"),
             ("POST", sync.KEYS_ROUTE, {"group_ids": [POOL]}),
         ])
 
