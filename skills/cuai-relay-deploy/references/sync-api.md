@@ -81,7 +81,28 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 
 每池对应的本站托管账号并发上限由同步器统一设为 `9999`，包括从旧版 `1` 升级的已有账号。只更新经过账号归属和号池绑定核对的托管连接，不修改其他本地账号、用户并发、密钥限额或手动启停。此数值是配置上限，实际可用并发仍受 CUAI 授权、上游限流和部署容量约束。
 
-托管 OpenAI 账号默认使用 `extra.openai_passthrough=true`，Anthropic 使用 `extra.anthropic_passthrough=true`。已有字段明确为 `false` 时保留，旧 OpenAI 透传字段的明确选择同样保留；只有缺失的设置才补齐。同步不会改变思考档位、云端工具费用上限或强制改换目录声明的协议。轮换 Key 时保留账号现有非敏感连接配置，只替换 CUAI 入口与本次签发的 Key。
+托管 OpenAI 账号默认使用 `extra.openai_passthrough=true`，Anthropic 使用 `extra.anthropic_passthrough=true`。已有字段明确为 `false` 时保留，旧 OpenAI 透传字段的明确选择同样保留；只有缺失的设置才补齐。公开能力按下表同步，保留本站手动覆盖；同步不改变云端工具费用上限，也不强制改换目录声明的协议。轮换 Key 时保留账号现有非敏感连接配置，只替换 CUAI 入口与本次签发的 Key。
+
+### 参数覆盖与运行版兼容
+
+模型能力使用 `GET /api/v2/relay/catalog?include_model_capabilities=true`。不带参数的目录形态不变；`revision` 继续绑定参考价和分组设置，另用 `capabilities_revision` 标识能力内容。旧主站不返回能力时，同步继续进行并保留已有能力。
+
+| CUAI 公开参数 | 本站保存与使用 |
+|---|---|
+| 公开模型名、协议、可用范围 | 更新托管目录和路由；已下架模型不再路由 |
+| 推理能力、档位和默认档位 | 写入 `extra.upstream_model_metadata`；2.2.0 已消费普通档位，但会丢弃 `persistent` |
+| 输入模态、上下文和最大上下文 | 写入能力快照；2.2.0 的 Codex 目录采用文本/图片模态与上下文 |
+| 最大输出 Token | 写入能力快照；2.2.0 未将其输出到 Codex 目录，需更新运行包 |
+| `ultra` | 写入独立 `cuai_relay_client_workflows`，表示客户端工作流；不是 API `reasoning.effort`，2.2.0 不消费该独立标记 |
+| 长上下文计价、生图开关、按张计费、峰时开关/起止/倍率、订阅类型 | 更新分组对应的 8 类公开设置，保留本站倍率、启停及后续手动覆盖 |
+| 峰时区 | 校验并报告 `unsupported_public_settings`；本站仍采用全局时区 |
+| 公开输入/输出、缓存读取/写入/1 小时写入、阶梯/时段和固定图片价 | 仅跟随模式写入价卡；手工价保留。当前 schema 无独立 12 小时缓存价字段 |
+| 服务档位/推理档位的独立加价、分组推理上限/映射、云端工具费用上限 | 当前公开 schema 未导出，下游不自动复刻；CUAI 主站仍执行自身配置 |
+| 并发 | 托管账号统一 9999，不复制主站资源限制 |
+
+能力只能来自主站公开白名单，包含未知字段的响应会拒绝。供应商地址、供应商密钥、内部账号编号、采购倍率、计价表达式与私有模型别名不下发。本站连接中保存的地址与 Key 是 CUAI 公网入口及 CUAI 为本安装签发的模型 Key。
+
+已知能力字段缺失时保留本站旧值；主站声明的新值只覆盖同步器此前管理且未被本站修改的字段。输出上限是模型能力声明，不能替代请求实际用量或作为额外配额预扣。
 
 CUAI v2 目录提供获授权的公开标识、名称、协议、模型可用性和版本。独立的参考价接口提供同一账号与目录版本下的公开单价，已包含 CUAI 展示倍率。安装令牌只能获取该账号获授权的号池。采购系数、内部销售系数、供应商连接和计价表达式由 CUAI 主站持有。
 
@@ -132,7 +153,7 @@ python3 <skill-dir>/scripts/sync.py local-login --target /opt/cuai-relay \
 | 接口 | 请求与返回 |
 |---|---|
 | `/api/v1/relay/authorizations` 或 `/api/user/relay/authorizations` | 本人登录签发、查询或撤销安装授权。新令牌仅签发时返回，部署主机私有保存。 |
-| `GET /api/v2/relay/catalog` | 返回版本、账号归属和公开号池元数据。 |
+| `GET /api/v2/relay/catalog` | 返回版本、账号归属和公开号池元数据；`include_model_capabilities=true` 追加公开能力及独立能力版本。 |
 | `GET /api/v2/relay/group-settings` | 返回与目录版本绑定的公开号池设置，不包含内部连接或供应商字段。 |
 | `GET /api/v2/relay/reference-prices` | 返回与目录版本一致的公开参考价及计费单位。 |
 | `POST /api/v2/relay/keys/reconcile` | 请求 `{"group_ids":["svc_..."]}`，按本安装和所选公开 ID 创建或复用 Key。 |

@@ -27,6 +27,7 @@ from deploy import BLOCKED_ARCHIVE_SHA256, MARKER, base_url, compose, installed,
 from onboard import NoRedirect, save_private, BASE
 
 CATALOG_ROUTE = "/api/v2/relay/catalog"
+CAPABILITY_CATALOG_ROUTE = CATALOG_ROUTE + "?include_model_capabilities=true"
 GROUP_SETTINGS_ROUTE = "/api/v2/relay/group-settings"
 REFERENCE_PRICES_ROUTE = "/api/v2/relay/reference-prices"
 KEYS_ROUTE = "/api/v2/relay/keys/reconcile"
@@ -65,6 +66,11 @@ PUBLIC_GROUP_SETTINGS = {
 UNSUPPORTED_PUBLIC_GROUP_FIELDS = {
     "peak_timezone": "本站 Sub2API 分组 PUT 接口没有按组时区字段，沿用本站全局时区。",
 }
+PUBLIC_MODEL_FIELDS = {
+    "reasoning", "reasoning_efforts", "default_reasoning_effort", "input_modalities",
+    "context_window", "max_context_window", "max_output_tokens", "client_workflows",
+}
+PUBLIC_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"}
 SYNCHRONIZATION_TOKEN = re.compile(r"cuai_sync_[0-9a-f]{64}")
 MODEL_TOKEN = re.compile(r"[A-Za-z0-9._~-]+[0-9a-f]{64}")
 POOL_ID = re.compile(r"svc_[0-9a-f]{24}")
@@ -122,7 +128,7 @@ class Client:
                 result = json.load(response)
         except urllib.error.HTTPError as error:
             error.close()
-            if error.code == 404 and self.url == BASE:
+            if error.code == 404 and self.url == BASE and path != GROUP_SETTINGS_ROUTE:
                 raise RuntimeError("CUAI 同步接口尚未部署；不能用模型 Key 或模拟价格替代。") from None
             raise RuntimeError("{} {}: HTTP {}".format(method, path.split("?")[0], error.code)) from None
         success = (isinstance(result, dict) and
@@ -251,12 +257,18 @@ def public_label(value):
 
 def checked_catalog(snapshot):
     if (not isinstance(snapshot, dict)
-            or snapshot.keys() != {"schema_version", "complete", "user_id", "revision", "groups"}
+            or not {"schema_version", "complete", "user_id", "revision", "groups"} <= snapshot.keys()
+            or not snapshot.keys() <= {"schema_version", "complete", "user_id", "revision", "groups",
+                                       "capabilities_revision"}
             or snapshot["schema_version"] != 2 or snapshot["complete"] is not True
             or not positive_id(snapshot["user_id"]) or not isinstance(snapshot["revision"], str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", snapshot["revision"])
             or not isinstance(snapshot["groups"], list)):
         raise ValueError("需要完整的 CUAI v2 公开目录。")
+    if "capabilities_revision" in snapshot and (
+            not isinstance(snapshot["capabilities_revision"], str)
+            or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", snapshot["capabilities_revision"]) is None):
+        raise ValueError("CUAI 模型能力版本无效。")
     seen = set()
     for group in snapshot["groups"]:
         if (not isinstance(group, dict)
@@ -282,20 +294,45 @@ def checked_catalog(snapshot):
             raise ValueError("CUAI v2 目录的高峰倍率无效。")
         if "peak_timezone" in group:
             public_label(group["peak_timezone"])
+        if "subscription_type" in group and group["subscription_type"] not in {"standard", "subscription"}:
+            raise ValueError("CUAI v2 目录的订阅类型无效。")
         if group.get("peak_enabled") and (
                 not group.get("peak_start") or not group.get("peak_end")
                 or "peak_multiplier" not in group or group["peak_multiplier"] <= 0):
             raise ValueError("CUAI v2 目录启用高峰倍率时必须提供有效时段和倍率。")
         names = set()
         for model in group["models"]:
-            if not isinstance(model, dict) or model.keys() != {"name"}:
-                raise ValueError("CUAI v2 目录只应提供公开模型名。")
+            if (not isinstance(model, dict) or "name" not in model
+                    or not model.keys() <= {"name"} | PUBLIC_MODEL_FIELDS):
+                raise ValueError("CUAI v2 目录只应提供公开模型名和已声明能力。")
             name = public_label(model["name"])
             if (not MODEL_NAME.fullmatch(name) or HOST_TEXT.search(name)
                     or "//" in name or "@" in name or name in names):
                 raise ValueError("CUAI v2 目录的模型名无效或重复。")
             names.add(name)
+            checked_model_capabilities(model)
     return snapshot
+
+
+def checked_model_capabilities(model):
+    if "reasoning" in model and type(model["reasoning"]) is not bool:
+        raise ValueError("CUAI 模型推理能力无效。")
+    for field, allowed in (
+            ("reasoning_efforts", PUBLIC_REASONING_EFFORTS),
+            ("input_modalities", {"text", "image", "audio", "video"}),
+            ("client_workflows", {"ultra"})):
+        if field in model and (
+                not isinstance(model[field], list)
+                or any(not isinstance(value, str) or value not in allowed for value in model[field])
+                or len(model[field]) != len(set(model[field]))):
+            raise ValueError("CUAI 模型能力列表无效。")
+    for field in ("context_window", "max_context_window", "max_output_tokens"):
+        if field in model and (type(model[field]) is not int or not 0 < model[field] <= 2**63 - 1):
+            raise ValueError("CUAI 模型 Token 上限无效。")
+    default = model.get("default_reasoning_effort")
+    if default is not None and (not isinstance(default, str) or default not in PUBLIC_REASONING_EFFORTS
+                                or "reasoning_efforts" in model and default not in model["reasoning_efforts"]):
+        raise ValueError("CUAI 模型默认推理档位无效。")
 
 
 def checked_group_settings(snapshot, catalog_snapshot):
@@ -654,7 +691,7 @@ def catalog(target):
 
 
 def catalog_snapshot(client):
-    snapshot = checked_catalog(client.call("GET", CATALOG_ROUTE))
+    snapshot = checked_catalog(client.call("GET", CAPABILITY_CATALOG_ROUTE))
     settings = client.call_optional("GET", GROUP_SETTINGS_ROUTE) if isinstance(client, CLIENT_TYPE) else None
     if settings is not None:
         snapshot = merge_group_settings(snapshot, settings)
@@ -1275,6 +1312,7 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     # while obsolete automatically imported CUAI cost metadata is discarded.
     desired.pop("cuai_upstream_cost_pricing", None)
     desired.pop("cuai_upstream_cost_metadata", None)
+    desired = merge_public_model_capabilities(source, models, desired, link)
     updates = {}
     if account.get("concurrency") != MANAGED_ACCOUNT_CONCURRENCY:
         updates["concurrency"] = MANAGED_ACCOUNT_CONCURRENCY
@@ -1313,6 +1351,51 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     link["key_fingerprint"] = fingerprint
     link.pop("disabled_by_sync", None)
     return account, bool(updates or created or initialized)
+
+
+def merge_public_model_capabilities(source, models, extra, link):
+    """Update public capabilities we own; missing fields and local edits remain."""
+    field_map = {
+        "reasoning": "reasoning", "reasoning_efforts": "supported_reasoning_levels",
+        "default_reasoning_effort": "default_reasoning_level", "input_modalities": "input_modalities",
+        "context_window": "context_window", "max_context_window": "max_context_window",
+        "max_output_tokens": "max_output_tokens",
+    }
+    desired = copy.deepcopy(extra)
+    snapshot = copy.deepcopy(desired.get("upstream_model_metadata") or {})
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("models", {}), dict):
+        raise ValueError("本站模型能力快照格式无效。")
+    metadata = snapshot.setdefault("models", {})
+    workflows = copy.deepcopy(desired.get("cuai_relay_client_workflows") or {})
+    if not isinstance(workflows, dict):
+        raise ValueError("本站客户端工作流配置格式无效。")
+    owned = link.setdefault("public_model_capabilities", {})
+    for model in source["models"]:
+        name = model["name"]
+        if name not in models:
+            continue
+        values = {target: copy.deepcopy(model[field]) for field, target in field_map.items() if field in model}
+        previous = owned.setdefault(name, {})
+        record = copy.deepcopy(metadata.get(name) or {"id": name})
+        if not isinstance(record, dict):
+            raise ValueError("本站模型能力记录格式无效。")
+        for field, value in values.items():
+            if field not in record or record[field] == value or record[field] == previous.get(field):
+                record[field] = value
+                previous[field] = copy.deepcopy(value)
+        if values and record != metadata.get(name):
+            metadata[name] = record
+        if "client_workflows" in model:
+            value = model["client_workflows"]
+            if name not in workflows or workflows[name] == value or workflows[name] == previous.get("client_workflows"):
+                workflows[name] = copy.deepcopy(value)
+                previous["client_workflows"] = copy.deepcopy(value)
+    if metadata and snapshot != extra.get("upstream_model_metadata"):
+        snapshot.setdefault("source", "cuai_relay_public")
+        desired["upstream_model_metadata"] = snapshot
+    if workflows:
+        desired["cuai_relay_client_workflows"] = workflows
+    return desired
 
 
 def stop_local(local, records, resource, link, identifier, flag, state_file, state):

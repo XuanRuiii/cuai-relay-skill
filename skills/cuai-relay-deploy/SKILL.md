@@ -23,6 +23,8 @@ license: MIT
 
 托管 OpenAI／Anthropic 连接默认开启对应协议的透传；旧连接缺少该字段时补齐，站主明确关闭的设置保留。Gemini 使用目录声明的原生协议。更新模型 Key 或入口地址时保留已有模型映射、协议和请求头设置；不把旧密钥或脱敏占位值写回。透传配置不代表模型能力或回答质量已经验收。
 
+同步器通过 `catalog?include_model_capabilities=true` 读取主站公开的推理档位、默认档位、输入模态、上下文与输出 Token 上限，写入本站托管账号的能力快照。主站未声明的字段不清空旧值，本站管理员后来手动改过的值保留。`ultra` 单独记录为客户端工作流，不作为 API 推理档位。绑定运行包 2.2.0 已消费推理、默认档位、图片输入和上下文；该旧包会忽略 `persistent`，不会把输出上限带到客户端目录。同步脚本更新不能修复这些运行包限制，详见[参数覆盖与运行版兼容](references/sync-api.md#参数覆盖与运行版兼容)。
+
 ## 新增或删除号池没有同步
 
 先在部署主机运行新版 `scripts/sync.py once --target /absolute/path/cuai-relay`，查看 `selection_mode`、`changes` 和 `waiting_for_local_activation`。`all_authorized` 每轮发现未来新池；`enabled` 只同步原手选名单。站主要求持续跟随 CUAI 新增及减少的全部授权池时，运行 `scripts/sync.py follow-all --target /absolute/path/cuai-relay`，它保留已有排除项和定价模式，切换为自动发现并立即同步。已有 `enabled` 站点若要从下一轮开始发现未来新池、但暂时保持当前未选池不接入，运行 `scripts/sync.py follow-new --target /absolute/path/cuai-relay`；它先校验完整公开目录和公开参考价，再将当前未选池写入 `excluded`，之后自动发现未来新增池。之后运行 `install-service` 更新常驻同步器。

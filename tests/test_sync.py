@@ -479,7 +479,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((group["status"], self.local.accounts[0]["status"]), ("inactive", "inactive"))
         self.assertEqual(self.initialize_public_catalog.call_args.args[2], {group["id"]: None})
         self.assertEqual([call.args for call in remote.call.call_args_list],
-                         [("GET", sync.CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE)])
+                         [("GET", sync.CAPABILITY_CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE)])
         self.assertEqual(len(self.local.accounts), 1)
 
     def test_automatic_exclusion_stops_only_excluded_pool_before_upstream_failure(self):
@@ -549,7 +549,7 @@ class SyncTests(unittest.TestCase):
         with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client") as local:
             with self.assertRaisesRegex(ValueError, "v2 公开目录"):
                 sync.synchronize(self.target)
-        remote.call.assert_called_once_with("GET", "/api/v2/relay/catalog")
+        remote.call.assert_called_once_with("GET", sync.CAPABILITY_CATALOG_ROUTE)
         local.assert_not_called()
         self.assertFalse((self.target / sync.STATE).exists())
 
@@ -620,7 +620,7 @@ class SyncTests(unittest.TestCase):
         with patch.object(sync, "Client", return_value=remote), patch.object(sync, "bound_local_client", return_value=self.local):
             result = sync.synchronize(self.target)
         self.assertEqual([call.args for call in remote.call.call_args_list], [
-            ("GET", sync.CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE),
+            ("GET", sync.CAPABILITY_CATALOG_ROUTE), ("GET", sync.REFERENCE_PRICES_ROUTE),
         ])
         self.assertEqual(result["selected_groups"], [])
         self.assertEqual(result["selection_mode"], "enabled")

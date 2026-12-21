@@ -1,0 +1,126 @@
+--- a/backend/internal/service/upstream_models.go
++++ b/backend/internal/service/upstream_models.go
+@@ -1824,7 +1824,7 @@
+ 		return "none"
+ 	case "extra-high", "extra_high":
+ 		return "xhigh"
+-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
++	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
+ 		return level
+ 	default:
+ 		return ""
+--- a/backend/internal/service/openai_codex_model_metadata.go
++++ b/backend/internal/service/openai_codex_model_metadata.go
+@@ -393,6 +393,15 @@
+ 		}
+ 		if i == 0 || maxContextWindow < result.MaxContextWindow {
+ 			result.MaxContextWindow = maxContextWindow
++		}
++	}
++	for i, candidate := range candidates {
++		if candidate.MaxOutputTokens <= 0 {
++			result.MaxOutputTokens = 0
++			break
++		}
++		if i == 0 || candidate.MaxOutputTokens < result.MaxOutputTokens {
++			result.MaxOutputTokens = candidate.MaxOutputTokens
+ 		}
+ 	}
+ 	return result
+@@ -455,6 +464,9 @@
+ 		descriptor.MaxContextWindow = metadata.MaxContextWindow
+ 		descriptor.ContextWindow = min(descriptor.ContextWindow, metadata.MaxContextWindow)
+ 	}
++	if metadata.MaxOutputTokens > 0 {
++		descriptor.MaxOutputTokens = metadata.MaxOutputTokens
++	}
+ }
+ 
+ // Ultra is a client workflow, not an upstream API effort. An API-only list
+--- a/backend/internal/service/openai_codex_models_service.go
++++ b/backend/internal/service/openai_codex_models_service.go
+@@ -402,6 +402,7 @@
+ 	SupportsParallelToolCalls         bool                            `json:"supports_parallel_tool_calls"`
+ 	ContextWindow                     int64                           `json:"context_window"`
+ 	MaxContextWindow                  int64                           `json:"max_context_window"`
++	MaxOutputTokens                   int64                           `json:"max_output_tokens,omitempty"`
+ 	AutoCompactTokenLimit             any                             `json:"auto_compact_token_limit"`
+ 	CompHash                          any                             `json:"comp_hash"`
+ 	EffectiveContextWindowPercent     int64                           `json:"effective_context_window_percent"`
+@@ -2348,6 +2349,9 @@
+ 		if metadata.ContextWindow > 0 {
+ 			fields = append(fields, "context_window", "max_context_window")
+ 		}
++		if metadata.MaxOutputTokens > 0 {
++			fields = append(fields, "max_output_tokens")
++		}
+ 
+ 		// List conversion has already applied live fields over account capabilities.
+ 		modelChanged := applyCodexToolCapabilities(model, metadata.CodexToolCapabilities, false)
+--- a/backend/internal/service/cuai_relay_capability_consumer_test.go
++++ b/backend/internal/service/cuai_relay_capability_consumer_test.go
+@@ -0,0 +1,64 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestCUAIRelayCapabilityConsumer(t *testing.T) {
++	body := []byte(`{"upstream_model_metadata":{"source":"cuai_relay_public","models":{"public-model":{"id":"public-model","reasoning":true,"supported_reasoning_levels":["high","persistent"],"context_window":200000,"max_output_tokens":32000}}}}`)
++	if path := os.Getenv("CUAI_RELAY_TEST_EXTRA"); path != "" {
++		var err error
++		body, err = os.ReadFile(path)
++		require.NoError(t, err)
++	}
++	var extra map[string]any
++	require.NoError(t, json.Unmarshal(body, &extra))
++	account := Account{
++		ID: 25, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
++		Credentials: map[string]any{
++			"base_url":      "https://cuai.de5.net/v1",
++			"model_mapping": map[string]any{"public-model": "public-model"},
++		},
++		Extra: extra,
++	}
++	svc := &GatewayService{accountRepo: codexModelsVisibilityAccountRepo{
++		byGroup: map[int64][]Account{735: {account}},
++	}}
++	t.Run("group catalog consumes imported capabilities", func(t *testing.T) {
++		manifest, err := svc.BuildCodexModelsManifestForGroup(context.Background(),
++			&Group{ID: 735, Platform: PlatformOpenAI}, "", []string{"public-model"})
++		require.NoError(t, err)
++		models := decodeCodexManifestModels(t, manifest)
++		require.Len(t, models, 1)
++		require.Equal(t, []string{"high", "persistent"}, effortsFromManifestModel(t, models[0]))
++		require.EqualValues(t, 200000, models[0]["context_window"])
++		require.EqualValues(t, 32000, models[0]["max_output_tokens"])
++		require.NotContains(t, string(manifest), "upstream_model_metadata")
++		require.NotContains(t, string(manifest), "base_url")
++	})
++	t.Run("converted upstream catalog consumes imported capabilities", func(t *testing.T) {
++		manifest, err := applySyncedAPIKeyCodexModelMetadata(
++			[]byte(`{"models":[{"slug":"public-model"}]}`), &account, true)
++		require.NoError(t, err)
++		models := decodeCodexManifestModels(t, manifest)
++		require.Equal(t, []string{"high", "persistent"}, effortsFromManifestModel(t, models[0]))
++		require.EqualValues(t, 200000, models[0]["context_window"])
++		require.EqualValues(t, 32000, models[0]["max_output_tokens"])
++	})
++	t.Run("output limit intersection preserves unknown", func(t *testing.T) {
++		candidates := []UpstreamModelMetadata{
++			{ID: "public-model", MaxOutputTokens: 64000},
++			{ID: "public-model", MaxOutputTokens: 32000},
++		}
++		require.EqualValues(t, 32000, intersectUpstreamModelMetadata("public-model", candidates).MaxOutputTokens)
++		candidates[1].MaxOutputTokens = 0
++		require.Zero(t, intersectUpstreamModelMetadata("public-model", candidates).MaxOutputTokens)
++	})
++}
