@@ -1,6 +1,7 @@
 import copy
 import datetime as dt
 import json
+import io
 from pathlib import Path
 import sys
 import tempfile
@@ -14,6 +15,31 @@ from test_reference_prices import PriceAPI, TOKEN_PRICE
 
 
 NATIVE_STATUS = {"cuai_only": True, "ledger_currency": "CNY", "ledger_epoch": "cny-v1"}
+
+
+class NativeEpochClientTests(unittest.TestCase):
+    def test_management_writes_declare_cny_epoch_and_reads_keep_contract(self):
+        client = sync.Client("http://127.0.0.1:1", "synthetic-session")
+        routes = [
+            ("POST", "/api/v1/admin/channels", {"model_pricing": [{"input_price": 0.01}]}),
+            ("PUT", "/api/v1/admin/accounts/1", {"extra": {"quota": 10}}),
+            ("PUT", "/api/v1/admin/groups/1", {"daily_limit_usd": 10}),
+            ("POST", "/api/v1/admin/redeem-codes", {"type": "balance", "value": 10}),
+            ("POST", "/api/v1/api-keys", {"quota": 10}),
+            ("GET", "/api/v1/status", None),
+            ("GET", sync.REFERENCE_PRICES_ROUTE + "?currency=CNY", None),
+            ("GET", sync.USAGE_ROUTE + "?currency=CNY", None),
+        ]
+        for method, path, payload in routes:
+            with self.subTest(method=method, path=path):
+                response = io.BytesIO(b'{"code":0,"data":{}}')
+                with patch.object(client.opener, "open", return_value=response) as opened:
+                    client.call(method, path, payload)
+                request = opened.call_args.args[0]
+                expected = None if method == "GET" else "cny-v1"
+                self.assertEqual(request.get_header("X-cuai-ledger-epoch"), expected)
+                if payload is not None:
+                    self.assertEqual(json.loads(request.data), payload)
 
 
 class NativeAPI(PriceAPI):

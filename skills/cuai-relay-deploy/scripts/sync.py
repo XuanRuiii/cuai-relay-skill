@@ -112,6 +112,8 @@ class Client:
 
     def call(self, method, path, payload=None, idem=None):
         headers = {"Accept": "application/json"}
+        if method not in {"GET", "HEAD"}:
+            headers["X-CUAI-Ledger-Epoch"] = LEDGER_EPOCH
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         data = None
