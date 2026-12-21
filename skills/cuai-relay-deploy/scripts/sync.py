@@ -446,10 +446,13 @@ def checked_time_pricing(value):
 def checked_reference_prices(snapshot, catalog_snapshot):
     checked_catalog(catalog_snapshot)
     fields = {"schema_version", "complete", "user_id", "catalog_revision", "revision", "groups"}
-    if (not isinstance(snapshot, dict) or snapshot.keys() != fields
+    currency_fields = {"currency": LEDGER_CURRENCY, "ledger_currency": LEDGER_CURRENCY,
+                       "ledger_epoch": LEDGER_EPOCH}
+    if (not isinstance(snapshot, dict) or not fields <= snapshot.keys() <= fields | currency_fields.keys()
             or snapshot["schema_version"] != 2 or snapshot["complete"] is not True
             or snapshot["user_id"] != catalog_snapshot["user_id"]
             or snapshot["catalog_revision"] != catalog_snapshot["revision"]
+            or any(name in snapshot and snapshot[name] != value for name, value in currency_fields.items())
             or not isinstance(snapshot["revision"], str)
             or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", snapshot["revision"]) is None
             or not isinstance(snapshot["groups"], list)):
@@ -713,7 +716,10 @@ def usage(target, pool_id, request_id=None, page=1, *, include_token_counts=Fals
     if include_token_counts:
         query["include_token_counts"] = "true"
     result = relay_client(target).call("GET", USAGE_ROUTE + "?" + urlencode(query))
-    if not isinstance(result, dict) or result.get("currency") != LEDGER_CURRENCY or not isinstance(result.get("data"), list):
+    if (not isinstance(result, dict) or result.get("currency") != LEDGER_CURRENCY
+            or any(name in result and result[name] != value for name, value in
+                   (("ledger_currency", LEDGER_CURRENCY), ("ledger_epoch", LEDGER_EPOCH)))
+            or not isinstance(result.get("data"), list)):
         raise ValueError("CUAI 未返回人民币实扣账单，未进行币种换算。")
     fields = ("request_id", "created_at", "actual_cost")
     cache_fields = ("cache_read_tokens", "cache_creation_tokens")

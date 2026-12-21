@@ -79,6 +79,15 @@ class CNYNativeTests(unittest.TestCase):
         self.assertEqual(self.local.writes, [])
         self.assertFalse(any(path == sync.KEYS_ROUTE for _, path, _ in self.calls))
 
+    def test_reference_price_currency_metadata_is_explicit_and_whitelisted(self):
+        marked = {**self.prices, "currency": "CNY", "ledger_currency": "CNY",
+                  "ledger_epoch": "cny-v1"}
+        self.assertEqual(sync.checked_reference_prices(marked, self.catalog), marked)
+        for field, value in (("currency", "USD"), ("ledger_currency", "USD"),
+                             ("ledger_epoch", "usd-v1"), ("source_url", "private")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                sync.checked_reference_prices({**marked, field: value}, self.catalog)
+
     def test_explicit_cny_requests_write_exact_prices_and_keep_new_pool_inactive(self):
         result = self.run_sync()
         group = self.local.groups[0]
@@ -144,6 +153,18 @@ class CNYNativeTests(unittest.TestCase):
                 patch.object(sync, "bound_local_client", return_value=self.local), \
                 self.assertRaisesRegex(ValueError, "未返回人民币"):
             sync.usage(self.target, POOL)
+
+    def test_usage_accepts_only_consistent_public_ledger_metadata(self):
+        remote = Mock()
+        marked = {"currency": "CNY", "ledger_currency": "CNY", "ledger_epoch": "cny-v1", "data": []}
+        remote.call.return_value = marked
+        with patch.object(sync, "relay_client", return_value=remote), \
+                patch.object(sync, "bound_local_client", return_value=self.local):
+            self.assertEqual(sync.usage(self.target, POOL), {"currency": "CNY", "data": []})
+            for field, value in (("ledger_currency", "USD"), ("ledger_epoch", "usd-v1")):
+                remote.call.return_value = {**marked, field: value}
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    sync.usage(self.target, POOL)
 
 
 if __name__ == "__main__":
