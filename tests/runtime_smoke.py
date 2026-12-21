@@ -337,7 +337,12 @@ def main():
                 token,
                 {"language": "en", "phrase": compliance["ack_phrase_en"]},
             )
-        if api(base, "GET", "/api/v2/relay/status", token) != {"cuai_only": True, "ledger_currency": "CNY", "ledger_epoch": "cny-v1"}:
+        runtime_status = api(base, "GET", "/api/v2/relay/status", token)
+        expected_status = {
+            "cuai_only": True, "ledger_currency": "CNY", "ledger_epoch": "cny-v1",
+            "currency": "CNY", "runtime_version": "2.3.0-cny1",
+        }
+        if any(runtime_status.get(key) != value for key, value in expected_status.items()):
             raise RuntimeError("Runtime is missing its CUAI-only policy")
         checks.append("authenticated_cuai_only_policy")
         reference_pricing = verify_reference_pricing(target, base, token)
