@@ -249,7 +249,7 @@ def main():
     p.add_argument("--session-kind", choices=["browser", "native"])
     sync_options = p.add_mutually_exclusive_group()
     sync_options.add_argument("--auto-sync", dest="auto_sync", action="store_true", default=None,
-                              help="enable 60-second systemd sync after setup (default)")
+                              help="enable 10-second systemd sync after setup (default)")
     sync_options.add_argument("--no-auto-sync", dest="auto_sync", action="store_false",
                               help="use an existing supervisor for sync.py watch instead of systemd")
     a = p.parse_args()
@@ -304,7 +304,7 @@ def main():
                 result["sync"] = connect(target, a.session_file, 365, session_kind=a.session_kind)
                 result["catalog"] = catalog(target)
                 if a.auto_sync is not False:
-                    result["auto_sync"] = install_service(target, 60)
+                    result["auto_sync"] = install_service(target, 10)
                 else:
                     result["auto_sync"] = {"installed": False, "requires_external_supervisor": True}
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:

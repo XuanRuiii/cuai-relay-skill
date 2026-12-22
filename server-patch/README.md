@@ -10,7 +10,7 @@
 go test -tags unit ./internal/service -run 'Test(CUAIRelayCapabilityConsumer|BuildCodexModelsManifestForGroup.*Metadata|CompleteAPIKeyCodexModelsManifestForClient)' -count=1
 ```
 
-测试默认使用合成公开能力；设置 `CUAI_RELAY_TEST_EXTRA` 可传入同步器生成的账号 `extra` JSON，验证实际跨语言产物。该补丁尚未绑定为新运行包，安装 Skill 不会把它自动应用到任何下游服务。
+测试默认使用合成公开能力；设置 `CUAI_RELAY_TEST_EXTRA` 可传入同步器生成的账号 `extra` JSON，验证实际跨语言产物。这是旧 2.2.0 的源码补丁归档；当前配套的 2.3.0-cny1 已包含这些消费者修正。安装 Skill 不会将补丁自动应用或替换任何下游正在运行的服务，旧站仍需按人民币升级步骤换包。
 
 ## v1 历史补丁
 

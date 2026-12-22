@@ -42,7 +42,7 @@ class ModelCapabilityTests(unittest.TestCase):
         sync.checked_catalog(self.snapshot)
         state, selected, sources, modes = sync.prepare_snapshot(self.target, self.snapshot)
         at = dt.datetime(2026, 12, 21, tzinfo=dt.timezone.utc)
-        keys = sync.active_keys({"user_id": 42, "keys": [fixtures.model_key()]}, 42, sources, at)
+        keys = sync.active_keys({"user_id": 42, "keys": [fixtures.model_key()]}, 42, sources, at) if sources else {}
         return sync.import_snapshot(
             self.target, self.snapshot, fixtures.reference_prices(self.snapshot),
             self.local, at, state, selected, sources, keys, modes,
@@ -86,6 +86,116 @@ class ModelCapabilityTests(unittest.TestCase):
         self.assertEqual(model["context_window"], 250000)
         self.assertEqual(model["input_modalities"], ["text", "image"])
         self.assertEqual(self.local.groups[0]["rate_multiplier"], 1)
+
+    def test_unpriced_model_capabilities_follow_add_update_remove_without_opening_routes(self):
+        first = self.synchronize()
+        group, account = self.local.groups[0], self.local.accounts[0]
+        self.assertEqual(account["extra"]["upstream_model_metadata"]["models"]["model-a"]["max_output_tokens"], 32000)
+        self.assertEqual(first["waiting_for_local_pricing"], [
+            {"group_id": fixtures.POOL, "models": ["model-a"]},
+        ])
+        self.assertEqual((group["status"], account["status"]), ("inactive", "inactive"))
+        self.assertEqual(account["extra"]["cuai_models"], [])
+        self.local.writes.clear()
+        repeated = self.synchronize()
+        self.assertEqual(repeated["updated_groups"], 0)
+        self.assertEqual(self.local.writes, [])
+        self.activate()
+        group["rate_multiplier"] = 1.8
+        self.synchronize()
+        self.local.call("PUT", "/api/v1/admin/accounts/1", {"status": "inactive"})
+        saved_prices = copy.deepcopy(group["model_pricing"])
+        model = {
+            "name": "model-b", "reasoning": True, "reasoning_efforts": ["high", "persistent"],
+            "default_reasoning_effort": "high", "max_output_tokens": 48000,
+            "client_workflows": ["ultra"],
+        }
+        self.snapshot["groups"][0]["models"].append(model)
+        added = self.synchronize()
+        metadata = account["extra"]["upstream_model_metadata"]["models"]
+        self.assertEqual(metadata["model-b"]["max_output_tokens"], 48000)
+        self.assertEqual(account["extra"]["cuai_relay_client_workflows"]["model-b"], ["ultra"])
+        self.assertEqual(added["waiting_for_local_pricing"], [
+            {"group_id": fixtures.POOL, "models": ["model-b"]},
+        ])
+        self.assertEqual(group["model_allowlist"]["models"], ["model-a"])
+        self.assertEqual(account["extra"]["cuai_models"], ["model-a"])
+        self.local.writes.clear()
+        repeated = self.synchronize()
+        self.assertEqual(repeated["updated_groups"], 0)
+        self.assertEqual(self.local.writes, [])
+        model["max_output_tokens"] = 64000
+        self.synchronize()
+        self.assertEqual(account["extra"]["upstream_model_metadata"]["models"]["model-b"]["max_output_tokens"], 64000)
+        self.snapshot["groups"][0]["models"].remove(model)
+        removed = self.synchronize()
+        self.assertNotIn("model-b", account["extra"]["upstream_model_metadata"]["models"])
+        self.assertNotIn("model-b", account["extra"]["cuai_relay_client_workflows"])
+        self.assertEqual(removed["changes"]["models_removed"], [
+            {"group_id": fixtures.POOL, "models": ["model-b"]},
+        ])
+        self.assertEqual(removed["waiting_for_local_pricing"], [])
+        self.assertEqual(group["model_pricing"], saved_prices)
+        self.assertEqual(group["rate_multiplier"], 1.8)
+        self.assertEqual((group["status"], account["status"]), ("active", "inactive"))
+        self.local.writes.clear()
+        self.synchronize()
+        self.assertEqual(self.local.writes, [])
+
+    def test_removed_model_preserves_owner_metadata_and_workflow_changes(self):
+        self.synchronize()
+        account = self.local.accounts[0]
+        metadata = account["extra"]["upstream_model_metadata"]["models"]
+        metadata["model-a"]["max_output_tokens"] = 64000
+        metadata["model-a"]["operator_note"] = "keep"
+        metadata["local-model"] = {"id": "local-model", "context_window": 12345}
+        account["extra"]["cuai_relay_client_workflows"]["model-a"] = ["owner-workflow"]
+        self.snapshot["groups"][0]["models"] = [{"name": "model-b"}]
+        self.synchronize()
+        self.assertEqual(account["extra"]["upstream_model_metadata"]["models"], {
+            "model-a": {"id": "model-a", "max_output_tokens": 64000, "operator_note": "keep"},
+            "local-model": {"id": "local-model", "context_window": 12345},
+        })
+        self.assertEqual(account["extra"]["cuai_relay_client_workflows"], {"model-a": ["owner-workflow"]})
+        state = json.loads((self.target / sync.STATE).read_text())
+        self.assertNotIn("model-a", state["groups"][fixtures.POOL]["public_model_capabilities"])
+        self.local.writes.clear()
+        self.synchronize()
+        self.assertEqual(self.local.writes, [])
+
+    def test_last_model_or_pool_removal_clears_owned_metadata_without_changing_prices(self):
+        for remove_pool in (False, True):
+            with self.subTest(remove_pool=remove_pool):
+                fixture = type(self)("test_public_capabilities_map_without_private_metadata_or_api_ultra")
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                fixture.synchronize()
+                fixture.activate()
+                fixture.synchronize()
+                group, account = fixture.local.groups[0], fixture.local.accounts[0]
+                saved_prices = copy.deepcopy(group["model_pricing"])
+                if remove_pool:
+                    fixture.snapshot["groups"] = []
+                else:
+                    fixture.snapshot["groups"][0]["models"] = []
+                fixture.synchronize()
+                self.assertEqual(account["extra"]["upstream_model_metadata"]["models"], {})
+                self.assertNotIn("cuai_relay_client_workflows", account["extra"])
+                self.assertEqual(account["extra"]["cuai_models"], [])
+                self.assertEqual((group["status"], account["status"]), ("inactive", "inactive"))
+                self.assertEqual(group["model_pricing"], saved_prices)
+                self.assertEqual(group["rate_multiplier"], 1)
+                fixture.local.writes.clear()
+                fixture.synchronize()
+                self.assertEqual(fixture.local.writes, [])
+
+    def test_case_alias_with_local_price_is_not_reported_as_waiting_for_price(self):
+        self.synchronize()
+        self.activate()
+        self.snapshot["groups"][0]["models"].append({"name": "Model-A"})
+        result = self.synchronize()
+        self.assertEqual(result["waiting_for_local_pricing"], [])
+        self.assertEqual(self.local.groups[0]["model_allowlist"]["models"], ["model-a"])
 
     def test_capability_revision_does_not_break_reference_or_settings_binding(self):
         settings = {

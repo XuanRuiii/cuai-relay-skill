@@ -287,7 +287,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-3:], ["up", "-d", "--build"])
         cuai.assert_called_once()
         download.assert_called_once()
-        service.assert_called_once_with(self.target.resolve(), 60)
+        service.assert_called_once_with(self.target.resolve(), 10)
         self.assertEqual(json.loads(out)["auto_sync"], {"service": "fixture.service"})
 
     def test_setup_external_supervisor_option_does_not_install_systemd(self):

@@ -1337,7 +1337,7 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     # while obsolete automatically imported CUAI cost metadata is discarded.
     desired.pop("cuai_upstream_cost_pricing", None)
     desired.pop("cuai_upstream_cost_metadata", None)
-    desired = merge_public_model_capabilities(source, models, desired, link)
+    desired = merge_public_model_capabilities(source, desired, link)
     updates = {}
     if account.get("concurrency") != MANAGED_ACCOUNT_CONCURRENCY:
         updates["concurrency"] = MANAGED_ACCOUNT_CONCURRENCY
@@ -1378,7 +1378,7 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     return account, bool(updates or created or initialized)
 
 
-def merge_public_model_capabilities(source, models, extra, link):
+def merge_public_model_capabilities(source, extra, link):
     """Update public capabilities we own; missing fields and local edits remain."""
     field_map = {
         "reasoning": "reasoning", "reasoning_efforts": "supported_reasoning_levels",
@@ -1395,10 +1395,24 @@ def merge_public_model_capabilities(source, models, extra, link):
     if not isinstance(workflows, dict):
         raise ValueError("本站客户端工作流配置格式无效。")
     owned = link.setdefault("public_model_capabilities", {})
+    published = {model["name"] for model in source["models"]}
+    for name in owned.keys() - published:
+        previous = owned.pop(name)
+        record = copy.deepcopy(metadata.get(name) or {})
+        if not isinstance(record, dict):
+            raise ValueError("本站模型能力记录格式无效。")
+        for field, value in previous.items():
+            if field == "client_workflows":
+                if workflows.get(name) == value:
+                    workflows.pop(name, None)
+            elif record.get(field) == value:
+                record.pop(field, None)
+        if not record or record == {"id": name}:
+            metadata.pop(name, None)
+        elif name in metadata:
+            metadata[name] = record
     for model in source["models"]:
         name = model["name"]
-        if name not in models:
-            continue
         values = {target: copy.deepcopy(model[field]) for field, target in field_map.items() if field in model}
         previous = owned.setdefault(name, {})
         record = copy.deepcopy(metadata.get(name) or {"id": name})
@@ -1415,11 +1429,13 @@ def merge_public_model_capabilities(source, models, extra, link):
             if name not in workflows or workflows[name] == value or workflows[name] == previous.get("client_workflows"):
                 workflows[name] = copy.deepcopy(value)
                 previous["client_workflows"] = copy.deepcopy(value)
-    if metadata and snapshot != extra.get("upstream_model_metadata"):
+    if (metadata or extra.get("upstream_model_metadata")) and snapshot != extra.get("upstream_model_metadata"):
         snapshot.setdefault("source", "cuai_relay_public")
         desired["upstream_model_metadata"] = snapshot
     if workflows:
         desired["cuai_relay_client_workflows"] = workflows
+    else:
+        desired.pop("cuai_relay_client_workflows", None)
     return desired
 
 
@@ -1439,7 +1455,7 @@ def stop_local(local, records, resource, link, identifier, flag, state_file, sta
     return True
 
 
-def stop_managed_pool(local, groups, accounts, gid, link, state_file, state):
+def stop_managed_pool(local, groups, accounts, gid, link, state_file, state, *, clear_capabilities=True):
     group = groups.get(link["group_id"])
     account = accounts.get(link["account_id"])
     if group and group["name"] != managed_name(state["user_id"], gid):
@@ -1469,9 +1485,11 @@ def stop_managed_pool(local, groups, accounts, gid, link, state_file, state):
                 continue
         else:
             extra = record.get("extra") or {}
-            if extra.get("cuai_models") == []:
+            desired = merge_public_model_capabilities({"models": []}, extra, link) if clear_capabilities else dict(extra)
+            desired["cuai_models"] = []
+            if extra == desired:
                 continue
-            payload = {"extra": {**extra, "cuai_models": []}}
+            payload = {"extra": desired}
         auto_disabled = record["status"] == "inactive" and link.get(flag) == record["updated_at"]
         updated = (update_group_routing(local, record, payload) if resource == "groups"
                    else update_local(local, resource, record, payload))
@@ -1547,6 +1565,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     state_file = target / STATE
     changed = 0
     waiting = []
+    waiting_for_local_pricing = []
     stopped_pools = set(pre_stopped)
     observed, changes = snapshot_changes(state, snapshot, price_snapshot, selected, stopped_pools)
     if state["groups"] or keys:
@@ -1614,6 +1633,11 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             restore = False
             link.pop("group_disabled_at", None)
         available = priced_models(group, offered)
+        if link["price_mode"] == "manual":
+            priced = {model.lower() for model in available}
+            pending = sorted(model for model in offered if model.lower() not in priced)
+            if pending:
+                waiting_for_local_pricing.append({"group_id": gid, "models": pending})
         updates = {}
         stopped = False
         if available:
@@ -1624,7 +1648,8 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
                 group = update_group_routing(local, group, updates)
                 groups_by_id[group["id"]] = group
         else:
-            stopped = stop_managed_pool(local, groups_by_id, accounts_by_id, gid, link, state_file, state)
+            stopped = stop_managed_pool(local, groups_by_id, accounts_by_id, gid, link, state_file, state,
+                                        clear_capabilities=False)
             if stopped:
                 stopped_pools.add(gid)
             group = groups_by_id[group["id"]]
@@ -1652,6 +1677,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     return {"updated_groups": changed, "selected_groups": sorted(selected),
             "unavailable_selected_groups": sorted(selected - keys.keys()),
             "waiting_for_local_activation": sorted(waiting), "revision": snapshot["revision"],
+            "waiting_for_local_pricing": sorted(waiting_for_local_pricing, key=lambda item: item["group_id"]),
             "reference_revision": price_snapshot["revision"],
             "unpublished_price_dimensions": [
                 item for item in unpublished_price_dimensions(price_snapshot) if item["group_id"] in selected
@@ -1867,7 +1893,7 @@ def main():
     p.add_argument("--include-token-counts", action="store_true", help="include billed cache token counts in usage")
     p.add_argument("--page", type=int, default=1)
     p.add_argument("--days", type=int, default=365)
-    p.add_argument("--interval", type=int, default=60)
+    p.add_argument("--interval", type=int, default=10)
     a = p.parse_args()
     if a.local_url and a.action != "preflight":
         p.error("--local-url is only for preflight; set CUAI_LOCAL_URL for authenticated actions")

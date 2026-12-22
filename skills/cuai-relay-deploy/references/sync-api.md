@@ -12,11 +12,13 @@ python3 <skill-dir>/scripts/sync.py preflight --target /opt/cuai-relay
 2. 运行 `sync.py connect --target /opt/cuai-relay` 完成账号授权和首次同步。可指定 `--session-file`，终端输入原生令牌时使用 `--session-kind native`。脚本在后台建立本安装的同步授权并保存凭据，不需要站主领取或填写授权编号，也不需要 CUAI 管理员资格。
 3. 首次接入默认持续发现 CUAI 已对外发布运营、当前启用且这个账号有权使用的公开号池，并在账号下逐池创建或复用模型 Key，再写入本站连接。内部、未发布、隐藏、停用和已删除的池不属于同步范围。配置保存在安装目录的 `cuai-relay-pools.json`，每次读取最新完整目录，不会把首次池列表固定下来。
 
+CUAI 端使用 `/api/v2/relay/authorizations` 建立用户安装授权，以该授权读取 `/api/v2/relay/catalog`，并通过 `/api/v2/relay/keys/reconcile` 创建或复用该用户的模型 Key。下游不使用 CUAI 管理员接口，也不取得供应商 URL、Key 或采购配置。
+
 ```json
 {"mode":"all_authorized","excluded":[],"price_modes":{}}
 ```
 
-4. `setup` 默认安装 60 秒自动同步服务；独立接入后运行 `sync.py install-service --target /opt/cuai-relay`。已有监督程序可以持续运行 `sync.py watch --target /opt/cuai-relay`。手动执行 `once` 可立即同步。新增池自动配置但保持停用，等待站主设置自己的售价和倍率并启用。参考价变化会出现在同步结果中，只有显式选择跟随模式的池才改写本站价卡。
+4. `setup` 默认安装间隔 10 秒的自动同步服务；独立接入后运行 `sync.py install-service --target /opt/cuai-relay`。已有监督程序可以持续运行 `sync.py watch --target /opt/cuai-relay`。每轮完成后等待 10 秒，实际传播时间还包含接口请求和本站写回，不是推送。手动执行 `once` 可立即开始一轮同步。新增池自动配置但保持停用，等待站主设置自己的售价和倍率并启用。参考价变化会出现在同步结果中，只有显式选择跟随模式的池才改写本站价卡。
 
 不想接入某个池时，将目录给出的 ID 加入 `excluded`；该池的本站托管连接会停用。旧的 `{"enabled":["svc_..."]}` 手选配置仍可用，只同步列出的池，不自动扩大范围。每个 ID 是 `svc_` 加 24 位十六进制字符，示例不是实际号池 ID。
 
@@ -28,6 +30,8 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 ```
 
 `follow-all` 在同步锁内将选择模式保存为 `all_authorized`，保留已有 `excluded`、`price_modes` 和托管映射，然后立即拉取完整目录并同步。它不会把新增池直接定价上线。若上游请求失败，已保存的自动发现模式仍有效，下次 `once` 或后台轮询继续处理。
+
+已有明确全量自动同步要求时，将以上两步作为接入或升级工作完成并验证，不要求用户每次新增池都重跑。核对 `selection_mode: "all_authorized"`、后台服务 `active: true` 和运行脚本摘要；已有明确排除项继续保留。
 
 已有 `enabled` 站点如果需要自动发现以后新上线的授权池，同时保持当前未选池继续排除，可执行：
 
@@ -50,6 +54,7 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 
 - `selection_mode: "enabled"`：只处理固定名单。需要发现未来新池时，执行 `follow-new`（保留当前未选池的排除状态）或 `follow-all`（纳入当前全部公开授权池），两者都会保留已有 `price_modes`。
 - `changes.new_pools` 已列出新池，且在 `waiting_for_local_activation` 中：已同步，需要本站定价并手动启用；不是同步失败。
+- `waiting_for_local_pricing` 列出缺少本站售价的模型：完整公开能力快照仍会同步，模型路由等本站定价后开放，不改写本站手工价或倍率。
 - `changes.removed_pools` 或 `stopped_pools`：上游删除、停用或撤回后，本站对应托管池和连接停止使用，分组模型路由、账号模型列表及公开目录清空。保留历史组记录与价卡，不物理删除账单。重复同步没有新变化时，这些数组为空。
 - 手动 `once` 成功但之后不再更新：检查同步服务日志及最近 `last_success`。仅运行一次不会持续同步。
 
@@ -60,7 +65,7 @@ python3 <skill-dir>/scripts/sync.py once --target /opt/cuai-relay
 python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 ```
 
-`install-service` 会先核对现有服务归属，再更新脚本并重启同步器；返回 `active: true` 和三个运行脚本的 SHA-256。只重启同步器，不重启模型转发容器。发现手工修改的服务或附加配置时，在覆盖脚本前报错，保留该配置供核对。
+`install-service` 会先核对现有服务归属，再从当前执行的 Skill 目录复制脚本并重启同步器；返回 `active: true` 和三个运行脚本的 SHA-256。必须使用新版 Skill 目录运行，不能从旧 `.cuai-sync-runtime/scripts` 运行并据此声称完成升级；命令不拉取 GitHub。只重启同步器，不重启模型转发容器。发现手工修改的服务或附加配置时，在覆盖脚本前报错，保留该配置供核对。
 
 CUAI 关闭或撤回权限的池会在成功取得完整快照后停用；移除的模型会从本站托管目录和路由删除。网络故障或不完整快照会报错，保留上一份有效配置，不会被当成“全部关池”。明确排除或从旧手选列表移除的池可在 CUAI 暂时不可达时先停用。
 
@@ -164,7 +169,7 @@ python3 <skill-dir>/scripts/sync.py local-login --target /opt/cuai-relay \
 
 ## 原生人民币账本兼容
 
-v1.5.0 仅支持原生人民币运行版。同步写入前必须由本站已登录的 `/api/v2/relay/status` 明确返回 `cuai_only: true`、`ledger_currency: "CNY"` 和 `ledger_epoch: "cny-v1"`。旧 2.2.0 仅返回 `cuai_only`，不能作为迁移完成证据；同步器会在创建连接、修改价卡和调组之前停止。页面显示人民币或汇率设为 1 不能替代真实账本迁移。
+v1.5 及以上版本仅支持原生人民币运行版。同步写入前必须由本站已登录的 `/api/v2/relay/status` 明确返回 `cuai_only: true`、`ledger_currency: "CNY"` 和 `ledger_epoch: "cny-v1"`。旧 2.2.0 仅返回 `cuai_only`，不能作为迁移完成证据；同步器会在创建连接、修改价卡和调组之前停止。页面显示人民币或汇率设为 1 不能替代真实账本迁移。
 
 公开报价和实扣查询显式请求 `currency=CNY`，响应中的币种也必须是 CNY。同步器不猜测汇率、不把 USD 改标签成 CNY，也不转换下游已有余额。站主自行按[人民币升级步骤](cny-upgrade.md)备份、停写、迁移账本并升级运行版，完成后恢复同步。本站手工价、销售倍率、手动启停、模型映射和账单须保留其真实含义。
 

@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -15,7 +17,7 @@ class SyncServiceTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.target = self.root / "site 10%"
         self.target.mkdir()
         self.target.joinpath(sync.AUTHORIZATION).write_text("{}")
@@ -62,12 +64,16 @@ class SyncServiceTests(unittest.TestCase):
         self.assertFalse(any(call[1] in {"restart", "enable", "daemon-reload"} for call in self.calls))
 
     def test_new_install_reports_active_service_and_matching_runtime(self):
-        result = sync.install_service(self.target, 60)
+        output = io.StringIO()
+        with patch.object(sync.sys, "argv", ["sync.py", "install-service", "--target", str(self.target)]), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(sync.main(), 0)
+        result = json.loads(output.getvalue())
         self.assertEqual(result["service"], self.service)
         self.assertTrue(result["active"])
-        self.assertEqual(result["interval_seconds"], 60)
+        self.assertEqual(result["interval_seconds"], 10)
         self.assertEqual(self.unit.read_text(),
-                         sync.sync_service_unit(self.target, sys.executable, 60, self.origin))
+                         sync.sync_service_unit(self.target, sys.executable, 10, self.origin))
         self.assertEqual(result["runtime_sha256"], {
             name: hashlib.sha256(self.scripts.joinpath(name).read_bytes()).hexdigest()
             for name in ("sync.py", "onboard.py", "deploy.py")
@@ -77,9 +83,9 @@ class SyncServiceTests(unittest.TestCase):
 
     def test_upgrades_generated_unit_without_old_origin_or_python(self):
         self.unit.write_text(self.legacy_unit())
-        sync.install_service(self.target, 60)
+        sync.install_service(self.target, 10)
         self.assertEqual(self.unit.read_text(),
-                         sync.sync_service_unit(self.target, sys.executable, 60, self.origin))
+                         sync.sync_service_unit(self.target, sys.executable, 10, self.origin))
         self.assertNotEqual(self.scripts.joinpath("sync.py").read_text(), "old sync.py")
         self.assertEqual(self.calls[0][1], "show")
 
@@ -173,6 +179,41 @@ class SyncServiceTests(unittest.TestCase):
         with patch.object(sync.subprocess, "run", side_effect=fail):
             with self.assertRaises(subprocess.CalledProcessError):
                 sync.install_service(self.target, 60)
+
+
+class SyncPollingCLITests(unittest.TestCase):
+    def test_watch_defaults_to_ten_seconds_and_preserves_interval_override(self):
+        for options, expected in (([], 10), (["--interval", "30"], 30)):
+            with self.subTest(options=options):
+                target = Path("/synthetic/relay")
+                with patch.object(sync.sys, "argv", ["sync.py", "watch", "--target", str(target), *options]), \
+                        patch.object(sync, "synchronize", return_value={"changes": []}) as synchronize, \
+                        patch.object(sync.time, "sleep", side_effect=KeyboardInterrupt) as sleep, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        sync.main()
+                synchronize.assert_called_once_with(target.resolve())
+                sleep.assert_called_once_with(expected)
+
+    def test_interval_bounds_remain_ten_to_3600_seconds(self):
+        for interval in (10, 3600):
+            with self.subTest(interval=interval), \
+                    patch.object(sync.sys, "argv", ["sync.py", "install-service", "--target", "/synthetic/relay",
+                                                    "--interval", str(interval)]), \
+                    patch.object(sync, "install_service", return_value={"active": True}) as install, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sync.main(), 0)
+                install.assert_called_once_with(Path("/synthetic/relay").resolve(), interval)
+        for interval in (9, 3601):
+            with self.subTest(interval=interval), \
+                    patch.object(sync.sys, "argv", ["sync.py", "install-service", "--target", "/synthetic/relay",
+                                                    "--interval", str(interval)]), \
+                    patch.object(sync, "install_service") as install, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    sync.main()
+                self.assertEqual(error.exception.code, 2)
+                install.assert_not_called()
 
 
 if __name__ == "__main__":

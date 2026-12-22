@@ -15,7 +15,7 @@ python3 <skill-dir>/scripts/deploy.py setup \
 
 首次接入若在等待管理员操作或主站接口，处理后重复运行同一条 `setup`。原 `.env`、Compose 项目和账号授权会复用，不需要手填授权编号。新站默认持续发现账号下全部授权池，自动建 Key 并配置下游连接。新池等待站主在本站定价和启用。
 
-`setup` 默认安装每 60 秒轮询的 systemd 服务，需要在具备 root 权限、运行 systemd 的 Linux 主机执行。已有其他监督程序时加 `--no-auto-sync`，并由该程序持续运行 `sync.py watch --target /opt/cuai-relay`；单独执行 `once` 不会持续同步。更新 Skill 后重新运行 `sync.py install-service --target /opt/cuai-relay`，将新脚本复制到现有同步服务并重启该服务，模型转发服务不重启。
+`setup` 默认安装间隔 10 秒的 systemd 轮询服务，每轮完成后等待 10 秒再检查，传播还包含接口和本站写回耗时。需要在具备 root 权限、运行 systemd 的 Linux 主机执行。已有其他监督程序时加 `--no-auto-sync`，并由该程序持续运行 `sync.py watch --target /opt/cuai-relay`；单独执行 `once` 不会持续同步。用户要求全量自动跟随时，已有站点先运行新版 `sync.py follow-all --target /opt/cuai-relay`，再从同一新版 Skill 目录运行 `sync.py install-service --target /opt/cuai-relay`，将新脚本复制到现有同步服务并重启该服务，模型转发服务不重启。从旧 `.cuai-sync-runtime` 副本运行更新命令只会复制旧文件，不会下载 GitHub 新版。
 
 ## 仅部署或使用本地运行包
 
