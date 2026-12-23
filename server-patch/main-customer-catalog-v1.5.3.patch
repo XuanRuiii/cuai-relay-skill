@@ -1,0 +1,404 @@
+--- a/backend/internal/handler/cuai_service_group_handler.go
++++ b/backend/internal/handler/cuai_service_group_handler.go
+@@ -72,6 +72,14 @@
+ 	return metadata
+ }
+ 
++func (m cuaiServiceGroupMetadata) publishedFor(group *service.Group, userID int64, activeOnly bool) bool {
++	return (!activeOnly || group.Status == service.StatusActive) && m.PoolType != "" && m.visibleTo(userID)
++}
++
++func (m cuaiServiceGroupMetadata) publicProtocol() string {
++	return cuaiPublicAPIProtocol(m.Platform)
++}
++
+ func (m cuaiServiceGroupMetadata) visibleModelNames(names []string) []string {
+ 	if len(m.HiddenModels) == 0 {
+ 		return names
+@@ -803,7 +811,7 @@
+ 	for _, group := range groups {
+ 		metadata := catalog[group.Name]
+ 		userID, _ := ctx.Value(cuaiCatalogUserContextKey{}).(int64)
+-		if group.Status == service.StatusActive && metadata.PoolType != "" && metadata.visibleTo(userID) {
++		if metadata.publishedFor(&group, userID, true) {
+ 			published = append(published, group)
+ 		}
+ 	}
+@@ -834,7 +842,7 @@
+ 	groupIDs := make([]int64, 0, len(groups))
+ 	for _, group := range groups {
+ 		userID, _ := cuaiConsoleUserID(c)
+-		if (!public || group.Status == service.StatusActive) && catalog[group.Name].PoolType != "" && catalog[group.Name].visibleTo(userID) {
++		if catalog[group.Name].publishedFor(&group, userID, public) {
+ 			groupIDs = append(groupIDs, group.ID)
+ 		}
+ 	}
+@@ -848,7 +856,7 @@
+ 		group := &groups[i]
+ 		metadata := catalog[group.Name]
+ 		userID, _ := cuaiConsoleUserID(c)
+-		if (public && group.Status != service.StatusActive) || metadata.PoolType == "" || !metadata.visibleTo(userID) {
++		if !metadata.publishedFor(group, userID, public) {
+ 			continue
+ 		}
+ 		var publicView cuaiPublicGroupProjection
+@@ -880,7 +888,7 @@
+ 			name = publicView.Name
+ 			description = publicView.Description
+ 			// Publish only the gateway wire protocol, never supplier platform types.
+-			platform = cuaiPublicAPIProtocol(metadata.Platform)
++			platform = metadata.publicProtocol()
+ 			brand = cuaiPublicModelBrand(metadata.Brand)
+ 			itemID = publicView.ID
+ 			models = metadata.visibleModelNames(models)
+--- a/backend/internal/handler/cuai_relay_handler.go
++++ b/backend/internal/handler/cuai_relay_handler.go
+@@ -18,7 +18,6 @@
+ 	"time"
+ 	"unicode"
+ 
+-	"github.com/Wei-Shaw/sub2api/internal/domain"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+ 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+@@ -29,13 +28,20 @@
+ // CUAIRelayHandler exposes public pool metadata and installation-scoped
+ // model credentials and settled charges.
+ type CUAIRelayHandler struct {
+-	db      *sql.DB
+-	keys    CUAIConsoleTokenStore
+-	console *CUAIConsoleContractHandler
++	capabilities relayCapabilityReader
++	db           *sql.DB
++	keys         CUAIConsoleTokenStore
++	console      *CUAIConsoleContractHandler
++}
++
++type relayCapabilityReader interface {
++	DeclaredRelayModelCapabilities(context.Context, *service.Group, []string) (map[string]service.RelayModelCapabilities, error)
+ }
+ 
+ func NewCUAIRelayHandler(workspace *CUAIWorkspaceHandler, console *CUAIConsoleContractHandler) *CUAIRelayHandler {
+-	return &CUAIRelayHandler{db: workspace.db, keys: workspace.keys, console: console}
++	h := &CUAIRelayHandler{db: workspace.db, keys: workspace.keys, console: console}
++	h.capabilities, _ = workspace.reasoningCatalog.(relayCapabilityReader)
++	return h
+ }
+ 
+ type relayAuthorization struct {
+@@ -181,15 +187,17 @@
+ }
+ 
+ type relayModel struct {
++	service.RelayModelCapabilities
+ 	Name string `json:"name"`
+ }
+ 
+ type relayGroup struct {
+-	ID       int64        `json:"-"`
+-	PublicID string       `json:"id"`
+-	Name     string       `json:"name"`
+-	Platform string       `json:"platform"`
+-	Models   []relayModel `json:"models"`
++	nativeGroup *service.Group
++	ID          int64        `json:"-"`
++	PublicID    string       `json:"id"`
++	Name        string       `json:"name"`
++	Platform    string       `json:"platform"`
++	Models      []relayModel `json:"models"`
+ 
+ 	publicPriceConfig  cuaiServiceGroupPricing
+ 	nativeModelPricing []service.ChannelModelPricing
+@@ -235,15 +243,13 @@
+ 	result := make([]relayGroup, 0, len(groups))
+ 	seenGroups := make(map[string]bool, len(groups))
+ 	for _, group := range groups {
+-		pool, configured := metadata[group.Name]
+-		platform := group.Platform
+-		if domain.UsesOpenAIGateway(platform) {
+-			platform = service.PlatformOpenAI
+-		}
+-		protocol := cuaiPublicAPIProtocol(platform)
+-		// Match the storefront publication boundary before exposing an available group.
+-		if !configured || pool.PoolType == "" || !pool.visibleTo(user) || protocol == "" {
++		pool := metadata[group.Name]
++		if !pool.publishedFor(&group, user, true) {
+ 			continue
++		}
++		protocol := pool.publicProtocol()
++		if protocol == "" {
++			return nil, errors.New("published relay pool has no public protocol")
+ 		}
+ 		public, err := cuaiPublicGroupProjectionFor(group.Name, pool)
+ 		if err != nil {
+@@ -253,7 +259,7 @@
+ 			return nil, errors.New("duplicate public relay pool ID")
+ 		}
+ 		seenGroups[public.ID] = true
+-		row := relayGroup{ID: group.ID, PublicID: public.ID, Name: public.Name, Platform: protocol,
++		row := relayGroup{nativeGroup: &group, ID: group.ID, PublicID: public.ID, Name: public.Name, Platform: protocol,
+ 			Models: []relayModel{}, publicPriceConfig: pricing[group.Name], nativeModelPricing: group.ModelPricing}
+ 		seenModels := make(map[string]bool, len(pool.CatalogModels))
+ 		for _, model := range pool.visibleModelNames(pool.CatalogModels) {
+@@ -288,7 +294,45 @@
+ 		return
+ 	}
+ 	payload["revision"] = revision
++	if c.Query("include_model_capabilities") == "true" {
++		if err := h.addRelayCapabilities(c.Request.Context(), groups); err != nil {
++			relayFailure(c, 503, "Public model capabilities unavailable")
++			return
++		}
++		capabilityRevision, err := relayPayloadRevision(relayCatalogPayload(auth.UserID, groups))
++		if err != nil {
++			relayFailure(c, 503, "Relay capability encoding failed")
++			return
++		}
++		payload["capabilities_revision"] = capabilityRevision
++		if c.Query("catalog_view") == "customer" {
++			payload["catalog_view"] = "customer"
++		}
++	}
+ 	c.JSON(200, gin.H{"code": 0, "data": payload})
++}
++
++func (h *CUAIRelayHandler) addRelayCapabilities(ctx context.Context, groups []relayGroup) error {
++	if h.capabilities == nil {
++		return errors.New("missing relay model catalog")
++	}
++	for _, group := range groups {
++		if len(group.Models) == 0 {
++			continue
++		}
++		ids := make([]string, len(group.Models))
++		for i, m := range group.Models {
++			ids[i] = m.Name
++		}
++		declared, err := h.capabilities.DeclaredRelayModelCapabilities(ctx, group.nativeGroup, ids)
++		if err != nil {
++			return err
++		}
++		for i, m := range group.Models {
++			group.Models[i].RelayModelCapabilities = declared[m.Name]
++		}
++	}
++	return nil
+ }
+ 
+ func relayCatalogPayload(userID int64, groups []relayGroup) gin.H {
+--- /dev/null
++++ b/backend/internal/handler/cuai_relay_customer_catalog_test.go
+@@ -0,0 +1,61 @@
++package handler
++
++import (
++	"context"
++	"encoding/json"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"strings"
++	"testing"
++)
++
++type relayCustomerStore struct {
++	CUAIConsoleTokenStore
++	groups []service.Group
++}
++
++func (s relayCustomerStore) GetAvailableGroups(context.Context, int64) ([]service.Group, error) {
++	return s.groups, nil
++}
++func (s relayCustomerStore) DeclaredRelayModelCapabilities(_ context.Context, g *service.Group, ids []string) (map[string]service.RelayModelCapabilities, error) {
++	if g.ID != 10 || len(ids) != 1 || ids[0] != "published" {
++		panic("unexpected catalog scope")
++	}
++	return map[string]service.RelayModelCapabilities{"published": {MaxOutputTokens: 8192}}, nil
++}
++func TestRelayCustomerCatalog(t *testing.T) {
++	store := relayCustomerStore{groups: []service.Group{{ID: 10, Name: "internal", Platform: service.PlatformComposite, Status: service.StatusActive, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"published", "hidden"}}}, {ID: 11, Name: "private", Status: service.StatusActive}, {ID: 12, Name: "paused", Status: "disabled"}}}
++	m := cuaiServiceGroupMetadata{PoolType: "stable", Platform: "gemini", PublicName: "Visible", PublicID: "svc_" + strings.Repeat("a", 24), CatalogModels: []string{"published", "hidden", "denied"}, HiddenModels: []string{"hidden"}}
++	private := m
++	private.VisibleUserIDs = []int64{99}
++	docs := &cuaiPoolDocuments{catalog: map[string]cuaiServiceGroupMetadata{"internal": m, "unbound": m, "private": private, "paused": m}, pricing: map[string]cuaiServiceGroupPricing{}}
++	ctx := context.WithValue(context.Background(), cuaiPoolDocumentsContextKey{}, docs)
++	h := CUAIRelayHandler{keys: store, capabilities: store, console: &CUAIConsoleContractHandler{pools: &CUAIServiceGroupHandler{}}}
++	groups, err := h.catalog(ctx, 42)
++	if err != nil || len(groups) != 1 || groups[0].Platform != "gemini" || groups[0].PublicID != m.PublicID || len(groups[0].Models) != 1 || groups[0].Models[0].Name != "published" {
++		t.Fatalf("wrong scope: %+v %v", groups, err)
++	}
++	before, _ := relayPayloadRevision(relayCatalogPayload(42, groups))
++	if err := h.addRelayCapabilities(ctx, groups); err != nil {
++		t.Fatal(err)
++	}
++	data, _ := json.Marshal(groups)
++	if strings.Contains(string(data), "internal") || !strings.Contains(string(data), `"max_output_tokens":8192`) {
++		t.Fatal(string(data))
++	}
++	plain, err := h.catalog(ctx, 42)
++	after, _ := relayPayloadRevision(relayCatalogPayload(42, plain))
++	if err != nil || before != after {
++		t.Fatal("reference revision changed")
++	}
++	m.PublicName = "Renamed"
++	docs.catalog["internal"] = m
++	renamed, err := h.catalog(ctx, 42)
++	if err != nil || len(renamed) != 1 || renamed[0].Name != m.PublicName || renamed[0].PublicID != m.PublicID {
++		t.Fatal("identity changed on rename")
++	}
++	m.Platform = ""
++	docs.catalog["internal"] = m
++	if _, err = h.catalog(ctx, 42); err == nil {
++		t.Fatal("invalid protocol must not simulate withdrawal")
++	}
++}
+--- a/backend/internal/service/cuai_declared_reasoning.go
++++ b/backend/internal/service/cuai_declared_reasoning.go
+@@ -6,18 +6,32 @@
+ // the Codex manifest, without filling unknown capabilities from model names.
+ func (s *GatewayService) DeclaredGroupReasoningEfforts(ctx context.Context, group *Group, modelIDs []string) (map[string][]string, error) {
+ 	result := make(map[string][]string)
++	err := s.eachDeclaredGroupModel(ctx, group, modelIDs, func(modelID string, metadata codexModelMetadataOverride) {
++		if metadata.reasoningConflict || (metadata.Reasoning != nil && !*metadata.Reasoning) {
++			result[modelID] = []string{}
++		} else if metadata.Reasoning != nil && *metadata.Reasoning {
++			result[modelID] = normalizeReasoningLevels(metadata.SupportedReasoningLevels)
++		}
++	})
++	if err != nil {
++		return nil, err
++	}
++	return result, nil
++}
++
++func (s *GatewayService) eachDeclaredGroupModel(ctx context.Context, group *Group, modelIDs []string, visit func(string, codexModelMetadataOverride)) error {
+ 	if s == nil || s.accountRepo == nil || group == nil {
+-		return result, nil
++		return nil
+ 	}
+ 	_, accounts, err := loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
+ 	if err != nil {
+-		return nil, err
++		return err
+ 	}
+ 	var routes []CompositeModelRoute
+ 	if group.Platform == PlatformComposite && s.compositeResolver != nil && s.compositeResolver.repo != nil {
+ 		routes, err = s.compositeResolver.repo.ListByGroup(ctx, group.ID, false)
+ 		if err != nil {
+-			return nil, err
++			return err
+ 		}
+ 	}
+ 	for _, modelID := range modelIDs {
+@@ -25,11 +39,7 @@
+ 		if !ok {
+ 			continue
+ 		}
+-		if metadata.reasoningConflict || (metadata.Reasoning != nil && !*metadata.Reasoning) {
+-			result[modelID] = []string{}
+-		} else if metadata.Reasoning != nil && *metadata.Reasoning {
+-			result[modelID] = normalizeReasoningLevels(metadata.SupportedReasoningLevels)
+-		}
++		visit(modelID, metadata)
+ 	}
+-	return result, nil
++	return nil
+ }
+--- /dev/null
++++ b/backend/internal/service/cuai_relay_capabilities.go
+@@ -0,0 +1,48 @@
++package service
++
++import "context"
++
++// RelayModelCapabilities is the entire public contract. Never embed the source
++// account, upstream model ID, free-form metadata or supplier tool definitions.
++type RelayModelCapabilities struct {
++	Reasoning        *bool     `json:"reasoning,omitempty"`
++	Efforts          *[]string `json:"reasoning_efforts,omitempty"`
++	Default          string    `json:"default_reasoning_effort,omitempty"`
++	Workflows        []string  `json:"client_workflows,omitempty"`
++	Modalities       []string  `json:"input_modalities,omitempty"`
++	ContextWindow    int64     `json:"context_window,omitempty"`
++	MaxContextWindow int64     `json:"max_context_window,omitempty"`
++	MaxOutputTokens  int64     `json:"max_output_tokens,omitempty"`
++}
++
++func publicRelayCapabilities(m codexModelMetadataOverride) RelayModelCapabilities {
++	c := RelayModelCapabilities{Reasoning: m.Reasoning, Modalities: normalizeCodexInputModalities(m.InputModalities), ContextWindow: m.ContextWindow, MaxContextWindow: m.MaxContextWindow, MaxOutputTokens: m.MaxOutputTokens}
++	if m.reasoningConflict {
++		disabled := false
++		c.Reasoning = &disabled
++	}
++	if c.Reasoning == nil {
++		return c
++	}
++	efforts := []string{}
++	if *c.Reasoning {
++		for _, v := range normalizeReasoningLevels(m.SupportedReasoningLevels) {
++			if v == "ultra" {
++				c.Workflows = []string{v}
++				continue
++			}
++			efforts = append(efforts, v)
++			if v == m.DefaultReasoningLevel {
++				c.Default = v
++			}
++		}
++	}
++	c.Efforts = &efforts
++	return c
++}
++
++func (s *GatewayService) DeclaredRelayModelCapabilities(ctx context.Context, group *Group, ids []string) (map[string]RelayModelCapabilities, error) {
++	out := make(map[string]RelayModelCapabilities, len(ids))
++	err := s.eachDeclaredGroupModel(ctx, group, ids, func(id string, m codexModelMetadataOverride) { out[id] = publicRelayCapabilities(m) })
++	return out, err
++}
+--- /dev/null
++++ b/backend/internal/service/cuai_relay_capabilities_test.go
+@@ -0,0 +1,28 @@
++package service
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func TestPublicRelayCapabilities(t *testing.T) {
++	yes := true
++	a := UpstreamModelMetadata{ID: "private", Description: "private", Reasoning: &yes, SupportedReasoningLevels: []string{"high", "persistent", "ultra"}, DefaultReasoningLevel: "high", InputModalities: []string{"image", "text"}, ContextWindow: 512, MaxContextWindow: 1024, MaxOutputTokens: 128}
++	b := a
++	b.MaxOutputTokens = 64
++	b.InputModalities = []string{"text"}
++	c := publicRelayCapabilities(intersectUpstreamModelMetadata("alias", []UpstreamModelMetadata{a, b}))
++	data, _ := json.Marshal(c)
++	if strings.Contains(string(data), "private") || c.MaxOutputTokens != 64 || c.Efforts == nil || strings.Join(*c.Efforts, ",") != "high,persistent" || c.Default != "high" || strings.Join(c.Workflows, ",") != "ultra" || strings.Join(c.Modalities, ",") != "text" {
++		t.Fatal(string(data))
++	}
++	b.MaxOutputTokens = 0
++	if publicRelayCapabilities(intersectUpstreamModelMetadata("alias", []UpstreamModelMetadata{a, b})).MaxOutputTokens != 0 {
++		t.Fatal("unknown output limit")
++	}
++	empty, _ := json.Marshal(publicRelayCapabilities(codexModelMetadataOverride{}))
++	if string(empty) != "{}" {
++		t.Fatal(string(empty))
++	}
++}
+--- a/backend/internal/service/openai_codex_model_metadata.go
++++ b/backend/internal/service/openai_codex_model_metadata.go
+@@ -465,6 +465,15 @@
+ 		}
+ 		if i == 0 || maxContextWindow < result.MaxContextWindow {
+ 			result.MaxContextWindow = maxContextWindow
++		}
++	}
++	for i, candidate := range candidates {
++		if candidate.MaxOutputTokens <= 0 {
++			result.MaxOutputTokens = 0
++			break
++		}
++		if i == 0 || candidate.MaxOutputTokens < result.MaxOutputTokens {
++			result.MaxOutputTokens = candidate.MaxOutputTokens
+ 		}
+ 	}
+ 	return result

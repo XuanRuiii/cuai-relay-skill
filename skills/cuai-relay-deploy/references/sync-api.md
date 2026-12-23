@@ -90,7 +90,7 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 
 ### 参数覆盖与运行版兼容
 
-模型能力使用 `GET /api/v2/relay/catalog?include_model_capabilities=true`。不带参数的目录形态不变；`revision` 继续绑定参考价和分组设置，另用 `capabilities_revision` 标识能力内容。旧主站不返回能力时，同步继续进行并保留已有能力。
+模型能力使用 `GET /api/v2/relay/catalog?include_model_capabilities=true&catalog_view=customer`。不带参数的目录形态不变。`revision` 继续绑定参考价和分组设置，另用 `capabilities_revision` 标识能力内容。尚未收到用户端目录的站点可继续使用旧版，结果标为 `legacy`，保留未声明的能力。首次成功导入 `customer` 后若又收到旧版，停止该轮，保留上次有效目录。正常撤池、失权仍按完整的用户端目录处理。
 
 | CUAI 公开参数 | 本站保存与使用 |
 |---|---|

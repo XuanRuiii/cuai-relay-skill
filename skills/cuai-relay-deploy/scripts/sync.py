@@ -27,7 +27,7 @@ from deploy import BLOCKED_ARCHIVE_SHA256, MARKER, base_url, compose, installed,
 from onboard import NoRedirect, save_private, BASE
 
 CATALOG_ROUTE = "/api/v2/relay/catalog"
-CAPABILITY_CATALOG_ROUTE = CATALOG_ROUTE + "?include_model_capabilities=true"
+CAPABILITY_CATALOG_ROUTE = CATALOG_ROUTE + "?include_model_capabilities=true&catalog_view=customer"
 GROUP_SETTINGS_ROUTE = "/api/v2/relay/group-settings"
 REFERENCE_PRICES_ROUTE = "/api/v2/relay/reference-prices"
 KEYS_ROUTE = "/api/v2/relay/keys/reconcile"
@@ -263,12 +263,15 @@ def checked_catalog(snapshot):
     if (not isinstance(snapshot, dict)
             or not {"schema_version", "complete", "user_id", "revision", "groups"} <= snapshot.keys()
             or not snapshot.keys() <= {"schema_version", "complete", "user_id", "revision", "groups",
-                                       "capabilities_revision"}
+                                       "capabilities_revision", "catalog_view"}
             or snapshot["schema_version"] != 2 or snapshot["complete"] is not True
             or not positive_id(snapshot["user_id"]) or not isinstance(snapshot["revision"], str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", snapshot["revision"])
             or not isinstance(snapshot["groups"], list)):
         raise ValueError("需要完整的 CUAI v2 公开目录。")
+    if "catalog_view" in snapshot and (
+            snapshot["catalog_view"] != "customer" or "capabilities_revision" not in snapshot):
+        raise ValueError("CUAI 用户端目录来源或模型能力版本无效。")
     if "capabilities_revision" in snapshot and (
             not isinstance(snapshot["capabilities_revision"], str)
             or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", snapshot["capabilities_revision"]) is None):
@@ -695,11 +698,14 @@ def catalog(target):
     prices = checked_reference_prices(
         client.call("GET", REFERENCE_PRICES_ROUTE + "?currency=" + LEDGER_CURRENCY), snapshot)
     return {"revision": snapshot["revision"], "groups": snapshot["groups"],
+            "catalog_view": snapshot.get("catalog_view", "legacy"),
             "reference_prices": prices["groups"], "reference_revision": prices["revision"]}
 
 
-def catalog_snapshot(client):
+def catalog_snapshot(client, state=None):
     snapshot = checked_catalog(client.call("GET", CAPABILITY_CATALOG_ROUTE))
+    if (state or {}).get("catalog_view") == "customer" and "catalog_view" not in snapshot:
+        raise RuntimeError("主站返回旧版目录，无法确认用户端完整范围。已暂停本轮同步，避免误撤池。")
     settings = client.call_optional("GET", GROUP_SETTINGS_ROUTE) if isinstance(client, CLIENT_TYPE) else None
     if settings is not None:
         snapshot = merge_group_settings(snapshot, settings)
@@ -1684,6 +1690,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
         changed += bool(created or price_changed or group["id"] in initialized
                         or updates or account_changed or restored or stopped)
     state["last_success"] = at.isoformat()
+    state["catalog_view"] = snapshot.get("catalog_view", "legacy")
     state["revision"] = snapshot["revision"]
     state["reference_revision"] = price_snapshot["revision"]
     changes["stopped_pools"] = sorted(stopped_pools)
@@ -1691,6 +1698,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     state["last_changes"] = changes
     save_private(state_file, state)
     return {"updated_groups": changed, "selected_groups": sorted(selected),
+            "catalog_view": state["catalog_view"],
             "unavailable_selected_groups": sorted(selected - keys.keys()),
             "waiting_for_local_activation": sorted(waiting), "revision": snapshot["revision"],
             "waiting_for_local_pricing": sorted(waiting_for_local_pricing, key=lambda item: item["group_id"]),
@@ -1727,7 +1735,7 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
             # temporary CUAI outage cannot change the saved selection.
             previous = read_selection_config(target, state or {"groups": {}})
             remote = relay_client(target)
-            prefetched_snapshot = catalog_snapshot(remote)
+            prefetched_snapshot = catalog_snapshot(remote, state)
             prefetched_prices = checked_reference_prices(
                 remote.call("GET", REFERENCE_PRICES_ROUTE + "?currency=" + LEDGER_CURRENCY), prefetched_snapshot)
             visible = {group["id"] for group in prefetched_snapshot["groups"]}
@@ -1756,7 +1764,7 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
                 deselected_updates = stop_managed_pools(local, groups, accounts, deselected,
                                                         target / STATE, state, stopped)
         client = remote or relay_client(target)
-        snapshot = prefetched_snapshot or catalog_snapshot(client)
+        snapshot = prefetched_snapshot or catalog_snapshot(client, state)
         prices = prefetched_prices or checked_reference_prices(
             client.call("GET", REFERENCE_PRICES_ROUTE + "?currency=" + LEDGER_CURRENCY), snapshot)
         state, selected, sources, price_modes = prepare_snapshot(target, snapshot, state, selection)

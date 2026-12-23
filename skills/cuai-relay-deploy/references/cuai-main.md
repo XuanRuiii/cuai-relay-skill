@@ -2,6 +2,8 @@
 
 ## 主站接口
 
+v1.5.3 主站配套补丁位于 GitHub 仓库的 `server-patch/main-customer-catalog-v1.5.3.patch`，由 CUAI 主站维护者应用。用户端与下游复用公开协议、可见性和公开名称。组合池按对外声明的协议接入。主站升级后，用站主授权运行 `catalog`，确认 `catalog_view` 为 `customer`，核对返回的公开 ID、协议和允许使用的模型，再检查 `once`。仅安装 Skill 不会升级主站。
+
 1. 主站提供 v2 目录、公开参考价、托管 Key 和实扣接口。`280_cuai_relay_authorizations.sql` 由现行迁移器执行，在隔离库和生产候选阶段分别核对。CUAI 专用下游版负责本站的固定出口限制，并通过原生管理员 `GET/PATCH /api/v1/admin/relay/group-pricing` 提供带版本检查的参考价写入。
 2. HTTPS 保留现有本人授权接口，并将 `/api/v2/relay/catalog`、`/api/v2/relay/reference-prices`、`/api/v2/relay/keys/reconcile`、`/api/v2/relay/usage` 指向配套的主站后端。撤掉能够读取内部计价结构的旧同步入口。采购侧每个下游使用独立账号，设置可绑定的号池、模型权限、额度及应付费率。
 3. 目录沿用 CUAI 已配置的公开池 ID、公开名称和显式公开模型别名。公开名称按纯文本处理，支持站主已确认的域名样式名称。调整公开名称、说明或分发权限需要站主明确授权。下游传入所选公开号池 ID，CUAI 再检查账号权限并签发该安装的模型 Key。主站把授权、选池、Key 和账单绑定到相同安装。

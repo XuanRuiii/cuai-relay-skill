@@ -2,7 +2,9 @@
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
-**Skill v1.5.2** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+**Skill v1.5.3** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+
+v1.5.3 按站主在 CUAI 用户端可见且有权绑定的公开目录同步。`catalog_view` 为 `customer` 表示主站已支持用户端目录。`legacy` 表示主站仍在返回旧版目录，组合池及推理参数可能缺失。维护者可查看[主站补丁](server-patch/README.md)。
 
 旧 2.2.0 站点需要先备份、停写并迁移账本，再升级运行包和同步器。只安装新版 Skill 不会替远程站点完成迁移；新版同步器会拒绝向旧美元运行版导入人民币价卡。
 
@@ -34,7 +36,7 @@ CUAI 端使用站主本人的用户授权接口，自动发现池并创建或复
 先在使用 Codex 的环境安装 Skill：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.2 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.3 --agent codex --scope user
 ```
 
 再在部署主机运行，将 `<skill-dir>` 换成 Skill 目录：
@@ -148,7 +150,7 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 
 ## 验证和文档
 
-v1.5.2 通过 181 项合成测试，并用隔离 PostgreSQL 验证了托管池改名。旧池重新开放时，同步器写入新参数不会被误判为站主手动停用。已经在旧版丢失自动恢复标记的池仍需站主核对后启用。运行包继续使用 2.3.0-cny1，各部署主机仍需更新后台脚本。
+v1.5.3 通过 183 项合成测试，覆盖用户端目录、Gemini 分组、目录降级保护和正式撤池。v1.5.2 已用隔离 PostgreSQL 验证托管池改名。已经在旧版丢失自动恢复标记的池仍需站主核对后启用。各部署主机仍需更新后台脚本。
 
 v1.5.0 通过 170 项 Python 回归，包含人民币协议、旧运行版拒绝、公开能力、价格同步与站主设置保留。运行包在 HPC 隔离 PostgreSQL、Redis 和合成上游验证新装、迁移及普通/流式人民币扣费。具体计数和实测范围见[验证记录](VALIDATION.md)。发布运行包不代表任何远程下游已完成升级。
 

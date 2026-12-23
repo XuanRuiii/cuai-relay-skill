@@ -75,6 +75,40 @@ class PoolLifecycleTests(TestCase):
         self.assertEqual(repeated["changes"]["stopped_pools"], [])
         self.assert_stopped_and_empty(group, account)
 
+    def test_customer_catalog_discovers_gemini_then_rejects_legacy_omission(self):
+        group, account = self.prepare_active_pool()
+        self.snapshot.update(catalog_view="customer", capabilities_revision="caps-1")
+        self.snapshot["groups"].append(public_pool(SECOND, name="Public Gemini", platform="gemini"))
+        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
+        result, remote = self.run_remote_sync()
+        self.assertIn("catalog_view=customer", remote.call.call_args_list[0].args[1])
+        self.assertEqual(result["catalog_view"], "customer")
+        self.assertEqual(self.local.groups[1]["platform"], "gemini")
+        self.assertEqual(self.local.accounts[1]["platform"], "gemini")
+        self.assertEqual(result["waiting_for_local_activation"], [SECOND])
+        self.local.writes.clear()
+        self.snapshot["groups"] = []
+        del self.snapshot["catalog_view"]
+        with self.assertRaisesRegex(RuntimeError, "旧版目录"):
+            self.run_remote_sync()
+        self.assertEqual(self.local.writes, [])
+        self.assertEqual((group["status"], account["status"]), ("active", "active"))
+        self.snapshot["catalog_view"] = "customer"
+        result, _ = self.run_remote_sync()
+        self.assertEqual(result["changes"]["removed_pools"], sorted([POOL, SECOND]))
+        self.assertEqual((group["status"], account["status"]), ("inactive", "inactive"))
+
+    def test_legacy_catalog_is_identified_and_unverified_source_rejected(self):
+        self.auto_select()
+        result, _ = self.run_remote_sync()
+        self.assertEqual(result["catalog_view"], "legacy")
+        self.local.writes.clear()
+        for view in ("internal", "customer"):
+            self.snapshot["catalog_view"] = view
+            with self.assertRaisesRegex(ValueError, "目录来源"):
+                self.run_remote_sync()
+        self.assertEqual(self.local.writes, [])
+
     def test_removing_last_model_clears_routes_and_is_idempotent(self):
         group, account = self.prepare_active_pool()
         self.snapshot["groups"] = [public_pool(models=())]
