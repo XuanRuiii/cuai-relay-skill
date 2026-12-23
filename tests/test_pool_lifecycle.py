@@ -29,7 +29,7 @@ class PoolLifecycleTests(TestCase):
 
     def prepare_active_pool(self):
         self.auto_select()
-        self.run_remote_sync()
+        self.run_remote_sync(all_authorized=True)
         group = self.activate_locally()
         self.run_remote_sync()
         account = self.local.accounts[0]
@@ -79,8 +79,11 @@ class PoolLifecycleTests(TestCase):
         group, account = self.prepare_active_pool()
         self.snapshot.update(catalog_view="customer", capabilities_revision="caps-1")
         self.snapshot["groups"].append(public_pool(SECOND, name="Public Gemini", platform="gemini"))
+        review, remote = self.run_remote_sync()
+        self.assertEqual(review["pending_pools"][SECOND]["name"], "Public Gemini")
+        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": [POOL]})
         self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
-        result, remote = self.run_remote_sync()
+        result, remote = self.run_remote_sync(accept=SECOND)
         self.assertIn("catalog_view=customer", remote.call.call_args_list[0].args[1])
         self.assertEqual(result["catalog_view"], "customer")
         self.assertEqual(self.local.groups[1]["platform"], "gemini")
@@ -108,6 +111,75 @@ class PoolLifecycleTests(TestCase):
             with self.assertRaisesRegex(ValueError, "目录来源"):
                 self.run_remote_sync()
         self.assertEqual(self.local.writes, [])
+
+    def test_first_auto_catalog_waits_before_keys_and_skip_survives_restart(self):
+        self.auto_select()
+        self.snapshot["groups"].append(public_pool(SECOND, name="Second pool"))
+        for _ in range(2):
+            result, remote = self.run_remote_sync()
+            self.assertEqual(set(result["pending_pools"]), {POOL, SECOND})
+            self.assertEqual(result["unavailable_selected_groups"], [])
+            self.assertFalse(any(c.args[0] == "POST" for c in remote.call.call_args_list))
+            self.assertFalse(self.local.writes)
+        result, _ = self.run_remote_sync(decline=SECOND)
+        self.assertEqual(set(result["pending_pools"]), {POOL})
+        result, remote = self.run_remote_sync(accept=POOL)
+        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": [POOL]})
+        self.assertEqual(result["waiting_for_local_activation"], [POOL])
+        self.assertEqual(self.local.groups[0]["status"], "inactive")
+        self.assertEqual(self.run_remote_sync()[0]["pending_pools"], {})
+        self.assertEqual(json.loads((self.target / sync.SELECTION).read_text())["excluded"], [SECOND])
+
+    def test_deleted_key_stays_stopped_until_owner_confirms_even_after_reauthorization(self):
+        group, account = self.prepare_active_pool()
+        self.keys["keys"] = [{"group_id": POOL, "status": "deleted", "expires_at": None}]
+        result, _ = self.run_remote_sync()
+        self.assertEqual(result["pending_pools"][POOL]["reason"], "deleted")
+        self.assert_stopped_and_empty(group, account)
+        self.assertEqual(self.run_remote_sync(accept=POOL)[0]["pending_pools"][POOL]["reason"], "deleted")
+        self.keys["keys"] = [model_key(POOL, SECOND_KEY)]
+        repeat, remote = self.run_remote_sync()
+        self.assertFalse(any(c.args[0] == "POST" for c in remote.call.call_args_list))
+        self.assert_stopped_and_empty(group, account)
+        self.assertEqual(repeat["pending_pools"][POOL]["reason"], "deleted")
+        result, _ = self.run_remote_sync(accept=POOL)
+        self.assertEqual(result["pending_pools"], {})
+        self.assertEqual(account["credentials"]["api_key"], SECOND_KEY)
+        self.assertNotIn(SECOND_KEY, json.dumps(result))
+        self.assert_local_data_preserved(group)
+
+    def test_review_retains_rename_settings_and_capability_notices_after_quiet_cycle(self):
+        group, _ = self.prepare_active_pool()
+        self.snapshot["groups"][0].update(name="New name", allow_image_generation=True)
+        self.snapshot["groups"][0]["models"][0]["context_window"] = 128000
+        result, _ = self.run_remote_sync()
+        self.assertFalse(result["pending_pools"])
+        self.assertTrue(group["allow_image_generation"])
+        self.assertEqual(group["description"], "New name")
+        self.assert_local_data_preserved(group)
+        repeat, _ = self.run_remote_sync()
+        self.assertFalse(any(repeat["changes"].values()))
+        output = io.StringIO()
+        with patch.object(sync.sys, "argv", ["sync.py", "review", "--target", str(self.target)]), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(sync.main(), 0)
+        changes = json.loads(output.getvalue())["last_changes"]
+        self.assertEqual(changes["renamed_pools"][0]["to"], "New name")
+        self.assertEqual(changes["settings_changed"][0]["fields"], ["allow_image_generation"])
+        self.assertEqual(changes["capabilities_changed"][0]["models"], ["model-a"])
+        self.assertNotIn(fixtures.MODEL_KEY, output.getvalue())
+        self.assertNotIn("credentials", output.getvalue())
+
+    def test_stale_decision_cannot_create_key_for_withdrawn_pool(self):
+        self.auto_select()
+        self.run_remote_sync()
+        self.snapshot["groups"] = []
+        with self.assertRaisesRegex(ValueError, "已撤回"):
+            self.run_remote_sync(accept=POOL)
+        self.assertFalse(self.local.writes)
+        self.assertEqual(self.run_remote_sync()[0]["pending_pools"], {})
+        with self.assertRaisesRegex(ValueError, "review"):
+            self.run_remote_sync(accept=POOL)
 
     def test_removing_last_model_clears_routes_and_is_idempotent(self):
         group, account = self.prepare_active_pool()
@@ -162,7 +234,10 @@ class PoolLifecycleTests(TestCase):
         self.run_remote_sync()
         self.assertEqual(self.local.writes, [])
         self.snapshot["groups"] = [public_pool()]
-        self.run_remote_sync()
+        notice, calls = self.run_remote_sync()
+        self.assertEqual(notice["pending_pools"][POOL]["reason"], "reopened")
+        self.assertFalse(any(c.args[0] == "POST" for c in calls.call.call_args_list))
+        self.run_remote_sync(accept=POOL)
         self.assertEqual((group["status"], account["status"]), ("active", "active"))
         self.assertEqual(group["model_allowlist"]["models"], ["model-a"])
 
@@ -172,7 +247,10 @@ class PoolLifecycleTests(TestCase):
         self.run_remote_sync()
         self.assert_stopped_and_empty(group, account)
         self.snapshot["groups"] = [public_pool()]
-        result, _ = self.run_remote_sync()
+        notice, calls = self.run_remote_sync()
+        self.assertEqual(notice["pending_pools"][POOL]["reason"], "reopened")
+        self.assertFalse(any(c.args[0] == "POST" for c in calls.call.call_args_list))
+        result, _ = self.run_remote_sync(accept=POOL)
         self.assertEqual((group["status"], account["status"]), ("active", "active"))
         self.assertEqual(group["model_allowlist"], {"enabled": True, "models": ["model-a"]})
         self.assertEqual(account["extra"]["cuai_models"], ["model-a"])
@@ -188,7 +266,10 @@ class PoolLifecycleTests(TestCase):
         state["groups"][POOL].pop("source_name", None)
         sync.save_private(state_file, state)
         self.snapshot["groups"] = [public_pool(name="Claude cursor", allow_image_generation=True)]
-        result, _ = self.run_remote_sync()
+        notice, calls = self.run_remote_sync()
+        self.assertEqual(notice["pending_pools"][POOL]["reason"], "reopened")
+        self.assertFalse(any(c.args[0] == "POST" for c in calls.call.call_args_list))
+        result, _ = self.run_remote_sync(accept=POOL)
         self.assertEqual(result["waiting_for_local_activation"], [])
         self.assertEqual((group["status"], account["status"]), ("active", "active"))
         self.assertEqual(group["description"], "Claude cursor")
@@ -204,7 +285,10 @@ class PoolLifecycleTests(TestCase):
         self.run_remote_sync()
         self.local.call("PUT", f"/api/v1/admin/groups/{group['id']}", {"description": "Local label"})
         self.snapshot["groups"] = [public_pool(name="Claude cursor", allow_image_generation=True)]
-        result, _ = self.run_remote_sync()
+        notice, calls = self.run_remote_sync()
+        self.assertEqual(notice["pending_pools"][POOL]["reason"], "reopened")
+        self.assertFalse(any(c.args[0] == "POST" for c in calls.call.call_args_list))
+        result, _ = self.run_remote_sync(accept=POOL)
         self.assertEqual(result["waiting_for_local_activation"], [POOL])
         self.assertEqual((group["status"], group["description"]), ("inactive", "Local label"))
         self.assert_local_data_preserved(group)
@@ -227,7 +311,10 @@ class PoolLifecycleTests(TestCase):
                     fixture.run_remote_sync()
                     fixture.assert_stopped_and_empty(group, account)
                     fixture.snapshot["groups"] = [public_pool()]
-                    result, _ = fixture.run_remote_sync()
+                    notice, calls = fixture.run_remote_sync()
+                    self.assertEqual(notice["pending_pools"][POOL]["reason"], "reopened")
+                    self.assertFalse(any(c.args[0] == "POST" for c in calls.call.call_args_list))
+                    result, _ = fixture.run_remote_sync(accept=POOL)
                     self.assertEqual(group["status"], "inactive")
                     if disabled in ("account", "both"):
                         self.assertEqual(account["status"], "inactive")
@@ -348,7 +435,6 @@ class PoolLifecycleTests(TestCase):
         self.run_follow_new()
         self.snapshot["groups"][0] = public_pool(models=("model-a", "model-b"))
         self.snapshot["groups"].append(public_pool(THIRD))
-        self.keys["keys"].append(model_key(THIRD, THIRD_KEY))
         result, remote = self.run_remote_sync()
         self.assertEqual(result["selection_mode"], "all_authorized")
         self.assertEqual(result["selected_groups"], [POOL, THIRD])
@@ -356,6 +442,10 @@ class PoolLifecycleTests(TestCase):
         self.assertEqual(result["changes"]["models_added"], [
             {"group_id": POOL, "models": ["model-b"]},
         ])
+        self.assertEqual(result["pending_pools"][THIRD]["reason"], "new")
+        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": [POOL]})
+        self.keys["keys"].append(model_key(THIRD, THIRD_KEY))
+        result, remote = self.run_remote_sync(accept=THIRD)
         self.assertEqual(len(self.local.groups), 2)
         remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": [POOL, THIRD]})
 

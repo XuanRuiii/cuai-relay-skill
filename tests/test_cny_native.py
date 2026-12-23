@@ -67,7 +67,7 @@ class CNYNativeTests(unittest.TestCase):
         self.remote = Mock()
         self.remote.call.side_effect = self.remote_call
         (self.target / sync.SELECTION).write_text(json.dumps({
-            "mode": "all_authorized", "excluded": [],
+            "enabled": [POOL],
             "price_modes": {POOL: "follow_cuai_reference"},
         }))
 

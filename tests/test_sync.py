@@ -210,11 +210,11 @@ class SyncTests(unittest.TestCase):
             "mode": "all_authorized", "excluded": list(excluded), "price_modes": {},
         }))
 
-    def run_remote_sync(self):
+    def run_remote_sync(self, **kwargs):
         remote = Mock()
         remote.call.side_effect = [self.snapshot, reference_prices(self.snapshot), self.keys]
         with patch.object(sync, "relay_client", return_value=remote):
-            result = sync.synchronize(self.target, self.local)
+            result = sync.synchronize(self.target, self.local, **kwargs)
         return result, remote
 
     def activate_locally(self):
@@ -271,7 +271,7 @@ class SyncTests(unittest.TestCase):
 
     def test_automatic_selection_discovers_future_pool_and_never_duplicates_connections(self):
         self.auto_select()
-        first, _ = self.run_remote_sync()
+        first, _ = self.run_remote_sync(all_authorized=True)
         self.assertEqual(first["selection_mode"], "all_authorized")
         self.assertEqual(first["changes"]["new_pools"], [POOL])
         self.assertEqual(self.local.accounts[0]["status"], "inactive")
@@ -280,10 +280,15 @@ class SyncTests(unittest.TestCase):
         self.activate_locally()
         self.run_remote_sync()
         self.snapshot["groups"].append(public_pool(SECOND))
-        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
         second, remote = self.run_remote_sync()
-        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": sorted([POOL, SECOND])})
+        self.assertEqual(second["pending_pools"][SECOND]["reason"], "new")
         self.assertEqual(second["changes"]["new_pools"], [SECOND])
+        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": [POOL]})
+        self.assertEqual(len(self.local.groups), 1)
+        self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
+        second, remote = self.run_remote_sync(accept=SECOND)
+        remote.call.assert_called_with("POST", sync.KEYS_ROUTE, {"group_ids": sorted([POOL, SECOND])})
+        self.assertEqual(second["pending_pools"], {})
         self.assertEqual(len(self.local.accounts), 2)
         self.assertEqual(self.local.accounts[1]["status"], "inactive")
         self.assertEqual(self.local.accounts[1]["concurrency"], 9999)
@@ -448,7 +453,7 @@ class SyncTests(unittest.TestCase):
         self.auto_select()
         self.snapshot["groups"] = [public_pool(models=("model-a", "model-b")), public_pool(SECOND)]
         self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
-        self.run_remote_sync()
+        self.run_remote_sync(all_authorized=True)
         group = self.activate_locally()
         second = self.local.groups[1]
         second.update(status="active", model_pricing=copy.deepcopy(group["model_pricing"]))
@@ -469,7 +474,7 @@ class SyncTests(unittest.TestCase):
 
     def test_complete_empty_catalog_stops_all_managed_pools_and_clears_their_directory(self):
         self.auto_select()
-        self.run_remote_sync()
+        self.run_remote_sync(all_authorized=True)
         group = self.activate_locally()
         self.run_remote_sync()
         self.snapshot["groups"] = []
@@ -489,7 +494,7 @@ class SyncTests(unittest.TestCase):
         self.auto_select()
         self.snapshot["groups"].append(public_pool(SECOND))
         self.keys["keys"].append(model_key(SECOND, SECOND_KEY))
-        self.run_remote_sync()
+        self.run_remote_sync(all_authorized=True)
         group = self.activate_locally()
         second = self.local.groups[1]
         second.update(status="active", model_pricing=copy.deepcopy(group["model_pricing"]))
@@ -509,7 +514,7 @@ class SyncTests(unittest.TestCase):
 
     def test_automatic_selection_partial_or_failed_upstream_keeps_active_configuration(self):
         self.auto_select()
-        self.run_remote_sync()
+        self.run_remote_sync(all_authorized=True)
         self.activate_locally()
         self.run_remote_sync()
         saved = (self.target / sync.STATE).read_bytes()

@@ -10,15 +10,15 @@ python3 <skill-dir>/scripts/sync.py preflight --target /opt/cuai-relay
 
 1. 本站管理员通过 `/native/admin/dashboard` 确认本站管理员协议。下游本人完成 CUAI 登录和验证码或 MFA。用本人正常登录取得的短期访问令牌，私下在终端输入或由本人放入部署主机权限为 `0600` 的私有文件。原生会话用 `{"access_token":"本人短期会话"}`，浏览器会话增加 `"kind":"browser"`。手工安装的站点指定稳定的 `--installation-name`。
 2. 运行 `sync.py connect --target /opt/cuai-relay` 完成账号授权和首次同步。可指定 `--session-file`，终端输入原生令牌时使用 `--session-kind native`。脚本在后台建立本安装的同步授权并保存凭据，不需要站主领取或填写授权编号，也不需要 CUAI 管理员资格。
-3. 首次接入默认持续发现 CUAI 已对外发布运营、当前启用且这个账号有权使用的公开号池，并在账号下逐池创建或复用模型 Key，再写入本站连接。内部、未发布、隐藏、停用和已删除的池不属于同步范围。配置保存在安装目录的 `cuai-relay-pools.json`，每次读取最新完整目录，不会把首次池列表固定下来。
+3. 首次接入默认持续发现 CUAI 已对外发布运营、当前启用且这个账号有权使用的公开号池，站主确认后在账号下逐池创建或复用模型 Key，再写入本站连接。内部、未发布、隐藏、停用和已删除的池不属于同步范围。配置保存在安装目录的 `cuai-relay-pools.json`，每次读取最新完整目录，不会把首次池列表固定下来。
 
-CUAI 端使用 `/api/v2/relay/authorizations` 建立用户安装授权，以该授权读取 `/api/v2/relay/catalog`，并通过 `/api/v2/relay/keys/reconcile` 创建或复用该用户的模型 Key。下游不使用 CUAI 管理员接口，也不取得供应商 URL、Key 或采购配置。
+CUAI 端使用 `/api/v1/relay/authorizations` 或 `/api/user/relay/authorizations` 建立用户安装授权，以该授权读取 `/api/v2/relay/catalog`，并通过 `/api/v2/relay/keys/reconcile` 创建或复用该用户的模型 Key。下游不使用 CUAI 管理员接口，也不取得供应商 URL、Key 或采购配置。
 
 ```json
 {"mode":"all_authorized","excluded":[],"price_modes":{}}
 ```
 
-4. `setup` 默认安装间隔 10 秒的自动同步服务；独立接入后运行 `sync.py install-service --target /opt/cuai-relay`。已有监督程序可以持续运行 `sync.py watch --target /opt/cuai-relay`。每轮完成后等待 10 秒，实际传播时间还包含接口请求和本站写回，不是推送。手动执行 `once` 可立即开始一轮同步。新增池自动配置但保持停用，等待站主设置自己的售价和倍率并启用。参考价变化会出现在同步结果中，只有显式选择跟随模式的池才改写本站价卡。
+4. `setup` 默认安装间隔 10 秒的自动同步服务；独立接入后运行 `sync.py install-service --target /opt/cuai-relay`。已有监督程序可以持续运行 `sync.py watch --target /opt/cuai-relay`。每轮完成后等待 10 秒，实际传播时间还包含接口请求和本站写回，不是推送。手动执行 `once` 可立即开始一轮同步。新增池经站主确认后自动配置但保持停用，等待站主设置自己的售价和倍率并启用。参考价变化会出现在同步结果中，只有显式选择跟随模式的池才改写本站价卡。
 
 不想接入某个池时，将目录给出的 ID 加入 `excluded`；该池的本站托管连接会停用。旧的 `{"enabled":["svc_..."]}` 手选配置仍可用，只同步列出的池，不自动扩大范围。每个 ID 是 `svc_` 加 24 位十六进制字符，示例不是实际号池 ID。
 
@@ -44,9 +44,24 @@ python3 <skill-dir>/scripts/sync.py install-service --target /opt/cuai-relay
 
 手工部署的站点通过自己的后台管理目录。先为新增号池和缺少公开身份的既有组保存公开资料，然后重跑 `once`。测试客户应能在本站选中已启用的公开号池并创建 API Key。
 
-同步结果的 `changes` 包含 `new_pools`、`removed_pools`、`stopped_pools`、`models_added`、`models_removed` 和 `reference_price_changes`；`watch` 将结果写入服务日志。可用 `journalctl -u <install-service 返回的服务名>` 查看。最近成功同步的完整参考报价保存在 `.cuai-sync-state.json` 的 `upstream_observed` 中，与本站售价分开；需要即时查询时运行 `sync.py catalog`。
+同步结果的 `changes` 包含 `new_pools`、`removed_pools`、`stopped_pools`、`models_added`、`models_removed`、`renamed_pools`、`settings_changed`、`capabilities_changed` 和 `reference_price_changes`；`watch` 将结果写入服务日志。可用 `journalctl -u <install-service 返回的服务名>` 查看。最近成功同步的完整参考报价保存在 `.cuai-sync-state.json` 的 `upstream_observed` 中，与本站售价分开；需要即时查询时运行 `sync.py catalog`。
 
 公开目录的基础字段保持兼容；分组设置由 `GET /api/v2/relay/group-settings` 提供，并绑定同一 `catalog_revision`。同步器只接受并写入这些公开字段：`long_context_pricing_enabled`、`allow_image_generation`、`image_count_billing`、`peak_enabled`、`peak_start`、`peak_end`、`peak_multiplier`、`subscription_type`、`peak_timezone`。它们通过本站 `PUT /api/v1/admin/groups/{id}` 更新，不会覆盖本站 `rate_multiplier` 或 `status`。`peak_timezone` 只做公开字段校验并在结果的 `unsupported_public_settings` 中报告；当前 Sub2API 分组 PUT 没有按组时区字段，继续使用本站全局时区。旧主站没有设置接口时按兼容模式继续同步号池和价格。公开字段从目录中移除时，若该值是同步器此前写入的，会清回本站默认值；站主后来手动改过的值会保留。目录中的其他未知字段（包括内部供应商字段）直接 fail-closed。
+
+### 号池待确认
+
+`once` 和常驻 `watch` 报告 `pending_pools`，`review` 只读本站最近一次同步结果。`new` 为新池，`reopened` 为恢复池，`deleted` 为托管 Key 已删除。首次默认安装也先列出待确认池。明确手选的 `enabled` 名单代表首次接入决定；仅当尚无成功同步记录时，站主明确执行 `follow-all` 表示同意首批全部未排除池，不代表同意后续新增池。不要代站主做这个决定。
+
+```sh
+python3 scripts/sync.py review --target /opt/cuai-relay
+python3 scripts/sync.py join --target /opt/cuai-relay --pool-id 'svc_替换为实际公开ID'
+# 或跳过：从手选名单移除，自动发现模式则加入 excluded
+python3 scripts/sync.py skip --target /opt/cuai-relay --pool-id 'svc_替换为实际公开ID'
+```
+
+`join` 重新核对本人可见目录、价格和公开 ID。已删 Key 不会自动恢复，原授权重试仍会得到 `deleted`。站主决定重新接入时，由本人使用同一个 CUAI 用户登录并运行下方 `authorize`，使用新的、未占用的 `--installation-name`（原名仍有效时会返回 409）；随后对该池执行 `join`。新安装授权也会为其他已选池签发或复用该授权下的 Key，旧授权及旧账单仍单独保留。不要删除原同步状态。`inactive` 和 `expired` 请先在 CUAI 用户端处理停用或过期原因。
+
+若公开报价只声明 `images`，生图使用 `/v1/images/generations`；同步了模型名不表示 `/v1/responses` 的主模型和生图工具可用。
 
 ### 新上线或删除号池没有出现在本站
 

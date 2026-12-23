@@ -2,7 +2,7 @@
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
-**Skill v1.5.3** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+**Skill v1.5.4** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
 
 v1.5.3 按站主在 CUAI 用户端可见且有权绑定的公开目录同步。`catalog_view` 为 `customer` 表示主站已支持用户端目录。`legacy` 表示主站仍在返回旧版目录，组合池及推理参数可能缺失。维护者可查看[主站补丁](server-patch/README.md)。
 
@@ -17,13 +17,13 @@ v1.5.3 按站主在 CUAI 用户端可见且有权绑定的公开目录同步。`
 | 功能 | 实际行为 |
 | --- | --- |
 | 按 CUAI 账号接入 | 站主本人登录并授权一次，脚本保存本安装的同步凭据；不需要手工填写授权编号。 |
-| 自动创建 API Key | 自动发现账号有权限使用的公开号池，在该账号下逐池创建或复用 Key，并配置到本站 Sub2API 连接。 |
+| 自动创建 API Key | 自动发现账号有权限使用的公开号池，站主确认后在该账号下创建或复用 Key，并配置到本站 Sub2API 连接。 |
 | 持续同步 | 默认每轮完成后等待 10 秒，继续检查新增号池、关闭或撤回权限的号池、模型增减、公开参数和参考价变化。 |
 | 下游自主经营 | 新池默认停用并采用手工定价，等待站主设置售价和倍率、确认启用。 |
 | 可选跟随参考价 | 只有明确设置为 `follow_cuai_reference` 的池才更新本站价卡；本站销售倍率和手工停用状态保留。 |
 | 断链后继续 | 失败会报错，保留上次有效配置；重试复用已创建的 Key 和连接，不重复开户。 |
 
-CUAI 端使用站主本人的用户授权接口，自动发现池并创建或复用用户 Key；本站使用 **Sub2API 后台接口 + 后台同步服务** 写入分组和连接。首次 CUAI 登录在 CUAI 网页完成，再由部署程序读取本人短期会话，不需要 CUAI 管理员权限或逐池手工建 Key。当前没有在 Sub2API 页面内新增 CUAI 登录或同步设置面板。
+CUAI 端使用站主本人的用户授权接口，自动发现池，确认后创建或复用用户 Key；本站使用 **Sub2API 后台接口 + 后台同步服务** 写入分组和连接。首次 CUAI 登录在 CUAI 网页完成，再由部署程序读取本人短期会话，不需要 CUAI 管理员权限或逐池手工建 Key。当前没有在 Sub2API 页面内新增 CUAI 登录或同步设置面板。
 
 10 秒是相邻同步轮次之间的等待时间，传播还需要接口请求与本站写回时间；这不是主站主动推送。CUAI 撤池或删模型后，对应下游目录和路由自动移除，保留历史账单。
 
@@ -36,7 +36,7 @@ CUAI 端使用站主本人的用户授权接口，自动发现池并创建或复
 先在使用 Codex 的环境安装 Skill：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.3 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.4 --agent codex --scope user
 ```
 
 再在部署主机运行，将 `<skill-dir>` 换成 Skill 目录：
@@ -51,8 +51,8 @@ python3 <skill-dir>/scripts/deploy.py setup \
 
 1. 在本站 `/native/admin/dashboard` 登录，确认管理员协议。本站初始凭据保存在 `/opt/cuai-relay/.env`。
 2. 在 CUAI 网页注册或登录，本人完成验证码或 MFA；按部署程序提示提供短期会话。也可以使用 `--session-file` 指定本人保存的 `0600` 私有会话文件。
-3. 程序自动发现授权号池、创建或复用 CUAI Key、配置本站分组和连接，并安装默认间隔 10 秒的同步服务。
-4. 在本站后台设置新池的售价、销售倍率并启用。未定价的新池保持停用。
+3. 程序自动发现授权号池，列出待确认项，并安装默认间隔 10 秒的同步服务。
+4. 用 `review` 查看，选择 `join` 后自动配置 Key 和连接。在本站后台设置新池的售价、销售倍率并启用。未定价的新池保持停用。
 
 途中等待管理员确认或发生网络故障时，处理后重复同一条 `setup` 即可。已有凭据、安装授权和站点数据会复用。
 
@@ -78,7 +78,7 @@ python3 <skill-dir>/scripts/sync.py watch --target /opt/cuai-relay
 }
 ```
 
-这个模式每轮读取账号最新的授权目录，未来新增池也会自动接入。默认采用 `manual`，不会用 CUAI 参考价覆盖本站售价。
+这个模式每轮读取账号最新的授权目录，未来新增池进入待确认列表。默认采用 `manual`，不会用 CUAI 参考价覆盖本站售价。
 
 不需要某个池时，把该池的真实公开 ID 加入 `excluded`。要跟随某个池的 CUAI 参考价时，在 `price_modes` 中为它设置 `follow_cuai_reference`：
 
@@ -101,6 +101,12 @@ python3 <skill-dir>/scripts/sync.py catalog --target /opt/cuai-relay
 CUAI 参考价已经包含 CUAI 展示倍率，本站销售倍率另行应用。下游在 CUAI 的实际消费作为采购成本，站主自行设置售价和倍率，并在本站模型广场展示。
 
 每个 CUAI 号池对应的本站托管账号并发上限为 `9999`，升级后下次同步也会校正旧账号的并发上限。
+
+## 号池变更由站主确认
+
+v1.5.4 的 `once`、`watch` 输出 `pending_pools`，包含公开名称、公开 ID、模型、原因和处理提示。新池、恢复开放的池和已删除托管 Key 的池等待站主决定。已接入池继续同步改名、模型和公开参数并记录变化；撤池、撤权或移除模型立即收回相应路由。手工价和本站倍率保留。
+
+从 Skill 目录运行 `python3 scripts/sync.py review --target /opt/cuai-relay`。选 `join` 接入或 `skip` 跳过。`deleted` 需要站主重新授权后再确认。详见[接入决定与重新授权](skills/cuai-relay-deploy/references/sync-api.md#号池待确认)。
 
 ## 同步结果
 

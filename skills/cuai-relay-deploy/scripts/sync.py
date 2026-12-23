@@ -962,7 +962,7 @@ def prepare_snapshot(target, snapshot, state=None, selection=None):
     return state, selected, active_sources, selection["price_modes"]
 
 
-def active_keys(key_data, user_id, expected, at):
+def active_keys(key_data, user_id, expected, at, unavailable=None):
     if (not isinstance(key_data, dict) or key_data.keys() != {"user_id", "keys"}
             or key_data["user_id"] != user_id or not isinstance(key_data["keys"], list)):
         raise ValueError("CUAI Key 清单与当前账号或 v2 契约不符。")
@@ -978,6 +978,9 @@ def active_keys(key_data, user_id, expected, at):
         expiry = entry["expires_at"]
         expired = expiry is not None and contract_timestamp(expiry) <= at
         if entry["status"] != "active" or expired:
+            if unavailable is not None:
+                unavailable[gid] = ("deleted" if entry["status"] == "deleted" else
+                                    "expired" if expired or entry["status"] == "expired" else "inactive")
             continue
         key = entry.get("key")
         if not isinstance(key, str) or not MODEL_TOKEN.fullmatch(key):
@@ -1548,6 +1551,10 @@ def snapshot_changes(state, snapshot, price_snapshot, selected, stopped):
         if group["id"] not in selected:
             continue
         observed[group["id"]] = {
+            "name": group["name"],
+            "settings": {k: group[k] for k in PUBLIC_GROUP_OPTIONAL_FIELDS | {"platform"} if k in group},
+            "capabilities": {m["name"]: {k: v for k, v in m.items() if k in PUBLIC_MODEL_FIELDS}
+                             for m in group["models"]},
             "models": sorted(model["name"] for model in group["models"]),
             "reference_prices": {
                 model["name"]: copy.deepcopy(model["reference_price"])
@@ -1562,10 +1569,21 @@ def snapshot_changes(state, snapshot, price_snapshot, selected, stopped):
         "removed_pools": sorted(previous_ids - observed.keys()),
         "stopped_pools": sorted(stopped),
         "models_added": [], "models_removed": [], "reference_price_changes": [],
+        "renamed_pools": [], "settings_changed": [], "capabilities_changed": [],
     }
     for gid in sorted(observed.keys() & previous.keys()):
         before, after = previous[gid], observed[gid]
+        old_name = before.get("name") or state["groups"].get(gid, {}).get("source_name")
+        if old_name and old_name != after["name"]:
+            changes["renamed_pools"].append({"group_id": gid, "from": old_name, "to": after["name"]})
+        if "settings" in before and before["settings"] != after["settings"]:
+            fields = sorted(k for k in before["settings"].keys() | after["settings"].keys()
+                            if before["settings"].get(k) != after["settings"].get(k))
+            changes["settings_changed"].append({"group_id": gid, "fields": fields})
+        old_caps = before.get("capabilities", {})
         for field, models in (
+            ("capabilities_changed", {m for m in old_caps.keys() & after["capabilities"].keys()
+                                      if old_caps[m] != after["capabilities"][m]}),
             ("models_added", set(after["models"]) - set(before["models"])),
             ("models_removed", set(before["models"]) - set(after["models"])),
             ("reference_price_changes", {
@@ -1578,8 +1596,32 @@ def snapshot_changes(state, snapshot, price_snapshot, selected, stopped):
     return observed, changes
 
 
+def pool_review(state, sources, selection, accept=None, initial_selection=()):
+    """An approved pool stays approved until withdrawal. Never grant a deleted key."""
+    previous = state.get("upstream_observed", state["groups"])
+    pending = {}
+    for gid, group in sources.items():
+        if gid == accept:
+            continue
+        prior = state.get("pending_pools", {}).get(gid, {})
+        if prior.get("reason") == "deleted":
+            pending[gid] = {**prior, "name": group["name"]}
+            continue
+        reason = prior.get("reason")
+        if gid not in previous or not previous[gid].get("models", True):
+            if gid in state["groups"]:
+                reason = "reopened"
+            elif selection.get("mode") == "all_authorized" and gid not in initial_selection:
+                reason = "new"
+        if reason in ("new", "reopened"):
+            pending[gid] = {"name": group["name"], "reason": reason,
+                            "message": ("号池恢复开放" if reason == "reopened" else "发现新号池")
+                                       + "，请决定是否接入。"}
+    return pending
+
+
 def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected, sources, keys, price_modes,
-                    pre_stopped=()):
+                    pre_stopped=(), pending_pools=None):
     state_file = target / STATE
     changed = 0
     waiting = []
@@ -1695,11 +1737,17 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     state["reference_revision"] = price_snapshot["revision"]
     changes["stopped_pools"] = sorted(stopped_pools)
     state["upstream_observed"] = observed
-    state["last_changes"] = changes
+    state["pending_pools"] = pending_pools or {}
+    if any(changes.values()):
+        state["last_changes"] = changes
+        state["last_change_at"] = state["last_success"]
     save_private(state_file, state)
     return {"updated_groups": changed, "selected_groups": sorted(selected),
             "catalog_view": state["catalog_view"],
-            "unavailable_selected_groups": sorted(selected - keys.keys()),
+            "pending_pools": state["pending_pools"],
+            "unavailable_selected_groups": sorted(selected - keys.keys() - {
+                gid for gid, item in state["pending_pools"].items() if item["reason"] in ("new", "reopened")
+            }),
             "waiting_for_local_activation": sorted(waiting), "revision": snapshot["revision"],
             "waiting_for_local_pricing": sorted(waiting_for_local_pricing, key=lambda item: item["group_id"]),
             "reference_revision": price_snapshot["revision"],
@@ -1712,7 +1760,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             "last_success": state["last_success"], "real_model_call_verified": False}
 
 
-def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
+def synchronize(target, local=None, *, all_authorized=False, follow_new=False, accept=None, decline=None):
     if all_authorized and follow_new:
         raise ValueError("follow-all 和 follow-new 不能同时使用。")
     with (target / ".cuai-sync.lock").open("a") as lock:
@@ -1722,6 +1770,9 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
         else:
             require_native_cny_ledger(local)
         state = read_sync_state(target)
+        decision = accept or decline
+        if decision and (not valid_pool_id(decision) or decision not in (state or {}).get("pending_pools", {})):
+            raise ValueError("请先用 review 核对待处理公开号池 ID。")
         selection = None
         remote = None
         prefetched_snapshot = None
@@ -1770,14 +1821,42 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False):
         state, selected, sources, price_modes = prepare_snapshot(target, snapshot, state, selection)
         if selection is None:
             selection = read_selection_config(target, state)
+        if decision and decision not in sources:
+            raise ValueError("该池已撤回、没有可用模型或不在选择范围，未执行本次决定。")
+        if decline:
+            if selection.get("mode") == "all_authorized":
+                selection["excluded"].append(decline)
+            else:
+                selection["enabled"].remove(decline)
+            save_private(target / SELECTION, selection)
+            selected.remove(decline)
+            sources.pop(decline)
+        initial = ()
+        if not state.get("last_success"):
+            if all_authorized:
+                initial = selected
+            elif follow_new:
+                initial = previous.get("enabled", [])
+        pending = pool_review(state, sources, selection, accept, initial)
+        for gid in pending:
+            sources.pop(gid)
         local = local or bound_local_client(target)
         at = dt.datetime.now(dt.timezone.utc)
         keys = {}
         if sources:
             key_data = client.call("POST", KEYS_ROUTE, {"group_ids": sorted(sources)})
-            keys = active_keys(key_data, state["user_id"], sources, at)
+            unavailable = {}
+            keys = active_keys(key_data, state["user_id"], sources, at, unavailable)
+            for gid, reason in unavailable.items():
+                message = {"deleted": "托管 Key 已删除。接入需站主重新授权后再选 join，原 Key 不会复活。",
+                           "expired": "托管 Key 已过期，请核对有效期或放弃接入。",
+                           "inactive": "托管 Key 未启用，请核对状态或放弃接入。"}[reason]
+                pending[gid] = {"name": sources[gid]["name"], "reason": reason, "message": message}
+        for group in snapshot["groups"]:
+            if group["id"] in pending:
+                pending[group["id"]]["models"] = [m["name"] for m in group["models"]]
         result = import_snapshot(target, snapshot, prices, local, at, state, selected, sources, keys, price_modes,
-                                 pre_stopped=stopped)
+                                 pre_stopped=stopped, pending_pools=pending)
         result["updated_groups"] += deselected_updates
         result["selection_mode"] = selection.get("mode", "enabled")
         return result
@@ -1905,7 +1984,8 @@ def install_service(target, interval):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=["preflight", "connect", "authorize", "catalog", "usage", "local-login",
-                                      "once", "follow-all", "follow-new", "watch", "install-service"])
+                                      "once", "follow-all", "follow-new", "review", "join", "skip",
+                                      "watch", "install-service"])
     p.add_argument("--target", type=Path)
     p.add_argument("--local-url", help="anonymous preflight for an existing site URL")
     p.add_argument("--session-file", type=Path)
@@ -1932,10 +2012,12 @@ def main():
         p.error("session and installation options require connect or authorize")
     if a.local_session_file is not None and a.action != "local-login":
         p.error("--local-session-file requires local-login")
-    if a.action == "usage" and not a.pool_id:
-        p.error("usage requires --pool-id")
-    if a.action != "usage" and (a.pool_id or a.request_id or a.page != 1 or a.include_token_counts):
-        p.error("--pool-id, --request-id, --page and --include-token-counts are only for usage")
+    if a.action in {"usage", "join", "skip"} and not a.pool_id:
+        p.error(a.action + " requires --pool-id")
+    if a.pool_id and a.action not in {"usage", "join", "skip"}:
+        p.error("--pool-id requires usage, join or skip")
+    if a.action != "usage" and (a.request_id or a.page != 1 or a.include_token_counts):
+        p.error("--request-id, --page and --include-token-counts are only for usage")
     while True:
         try:
             if a.action == "preflight":
@@ -1949,6 +2031,14 @@ def main():
                                    installation_name=a.installation_name)
             elif a.action == "catalog":
                 result = catalog(target)
+            elif a.action == "review":
+                state = read_sync_state(target) or {}
+                result = {field: state.get(field) for field in
+                          ("catalog_view", "last_success", "last_change_at", "last_changes", "pending_pools")}
+            elif a.action == "join":
+                result = synchronize(target, accept=a.pool_id)
+            elif a.action == "skip":
+                result = synchronize(target, decline=a.pool_id)
             elif a.action == "local-login":
                 result = local_login(target, a.local_session_file)
             elif a.action == "usage":
