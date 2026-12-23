@@ -189,3 +189,19 @@ v1.5 及以上版本仅支持原生人民币运行版。同步写入前必须由
 公开报价和实扣查询显式请求 `currency=CNY`，响应中的币种也必须是 CNY。同步器不猜测汇率、不把 USD 改标签成 CNY，也不转换下游已有余额。站主自行按[人民币升级步骤](cny-upgrade.md)备份、停写、迁移账本并升级运行版，完成后恢复同步。本站手工价、销售倍率、手动启停、模型映射和账单须保留其真实含义。
 
 `setup` 为新站下载固定 SHA-256 的 2.3.0-cny1 运行包；已有目录复用安装记录，不自动替换旧程序，也不会替站主迁移账本。
+
+## v1.5.5 服务档位与缺池排查
+
+仅 `GET /api/v2/relay/reference-prices?currency=CNY` 发送 `X-CUAI-Relay-Price-Features: service-tiers-v1`。Token 参考价可带 `service_tiers`，只允许有限正数 `fast_multiplier`、`flex_multiplier`。标准单价已包含 CUAI 账号适用的静态倍率，附加档位写入原生倍率字段，不能再乘到标准单价。未返回该对象时不更改本地档位；对象移除某个字段时，只清理仍等于上次同步公开值的档位。旧客户端收不到新字段，标准价保留。没有可核验的价卡时不补零价。
+
+主站对旧同步器继续返回标准档人民币参考价，避免仅因存在 Fast 或 Flex 就把在售模型误判为无报价。旧同步器的附加档位沿用本站配置。v1.5.5 在跟随价模式下同步原生 Fast、Flex 倍率，标准价不重复乘 CUAI 倍率。手工定价、本站销售倍率和手工停用状态保留。
+
+已有人民币站点更新 Skill 后，在站点主机的新版 Skill 目录执行（替换为实际部署目录）：
+
+```bash
+python3 scripts/sync.py once --target /opt/cuai-relay
+python3 scripts/sync.py review --target /opt/cuai-relay
+python3 scripts/sync.py install-service --target /opt/cuai-relay
+```
+
+`once` 成功再用 root 运行 `install-service` 更新常驻同步器。`review` 读取最近成功同步结果：`pending_pools` 等待接入确认，`waiting_for_local_activation` 等待本站启用，`waiting_for_local_pricing` 等待本站定价，`unpriced_reference_models` 表示跟随价池缺少主站参考价，`unmapped_reference_models` 表示报价不能映射。恢复池、新池和已删 Key 仍由站主决定。无需重装运行包。

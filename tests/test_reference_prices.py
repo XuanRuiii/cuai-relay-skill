@@ -92,6 +92,7 @@ class ReferencePriceTests(unittest.TestCase):
         self.assertEqual(group["status"], "inactive")
         self.assertEqual(group["rate_multiplier"], 1)
         self.assertEqual(result["waiting_for_local_activation"], [POOL])
+        self.assertEqual(sync.read_sync_state(self.target)["waiting_for_local_activation"], [POOL])
         self.assertEqual(group["model_pricing"][0]["input_price"], 20 / 1_000_000)
         self.assertEqual(group["model_pricing"][0]["cache_write_1h_price"], 40 / 1_000_000)
         self.assertTrue(group["long_context_pricing_enabled"])
@@ -99,6 +100,33 @@ class ReferencePriceTests(unittest.TestCase):
         self.local.writes.clear()
         self.run_sync()
         self.assertEqual(self.local.writes, [])
+
+    def test_service_tiers_do_not_change_standard_price_or_owner_rate(self):
+        self.run_sync()
+        group = self.local.groups[0]
+        group.update(status="active", rate_multiplier=1.7)
+        quote = self.prices["groups"][0]["models"][0]["reference_price"]
+        quote["service_tiers"] = {"fast_multiplier": 2, "flex_multiplier": .5}
+        self.run_sync()
+        native = group["model_pricing"][0]
+        self.assertEqual((native["input_price"], native["fast_multiplier"], native["flex_multiplier"]),
+                         (20 / 1_000_000, 2, .5))
+        self.assertEqual((group["rate_multiplier"], group["status"]), (1.7, "active"))
+        self.local.writes.clear()
+        self.run_sync()
+        self.assertFalse(self.local.writes)
+        native["flex_multiplier"] = .75
+        quote["service_tiers"] = {}
+        self.run_sync()
+        self.assertNotIn("fast_multiplier", group["model_pricing"][0])
+        self.assertEqual(group["model_pricing"][0]["flex_multiplier"], .75)
+
+    def test_reject_private_or_invalid_service_tier_fields_before_writes(self):
+        for invalid in ({"key": "private"}, {"fast_multiplier": True}, {"flex_multiplier": -1}, None):
+            self.prices["groups"][0]["models"][0]["reference_price"]["service_tiers"] = invalid
+            with self.assertRaises(ValueError):
+                self.run_sync()
+        self.assertFalse(self.local.writes)
 
     def test_case_variant_with_unpublished_price_does_not_block_the_quoted_model(self):
         self.catalog["groups"][0]["models"].insert(0, {"name": "Model-A"})
@@ -179,7 +207,9 @@ class ReferencePriceTests(unittest.TestCase):
                      model_pricing=[{"models": ["model-a"], "input_price": .2, "output_price": .4}])
         self.run_sync()
         self.prices["groups"][0]["models"][0]["reference_price"]["token_tiers"][0]["input_price"] = 30
+        self.prices["groups"][0]["models"][0]["reference_price"]["service_tiers"] = {"fast_multiplier": 2}
         result = self.run_sync()
+        self.assertNotIn("fast_multiplier", group["model_pricing"][0])
         self.assertEqual(result["changes"]["reference_price_changes"],
                          [{"group_id": POOL, "models": ["model-a"]}])
         self.assertEqual(group["model_pricing"][0]["input_price"], .2)
@@ -242,6 +272,8 @@ class ReferencePriceTests(unittest.TestCase):
         self.prices["groups"][0]["models"][0]["reference_price"] = None
         self.run_sync()
         self.assertEqual(group["status"], "inactive")
+        self.assertEqual(sync.read_sync_state(self.target)["unpriced_reference_models"],
+                         [{"group_id": POOL, "model": "model-a"}])
         self.assertEqual(group["model_pricing"][0]["input_price"], 20 / 1_000_000)
         self.assertEqual(self.local.public_cards[group["id"]][0]["input_price"], 20 / 1_000_000)
         self.assertEqual(self.local.accounts[0]["status"], "inactive")

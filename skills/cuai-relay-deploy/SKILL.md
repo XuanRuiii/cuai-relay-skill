@@ -39,6 +39,8 @@ license: MIT
 
 同一公开 ID 改名或撤下后重新开放时，按 ID 核对托管分组。v1.5.2 起，配套 Compose 站点会更新仍沿用旧名的公开名称，保留站主自定义公开别名。同步器自行写入新参数不会阻止原可售池恢复。旧版若已丢失自动停用标记，无法区分站主手动停用，需由站主核对 `waiting_for_local_activation`、售价和模型后启用原池，无需重建 Key。
 
+v1.5.5 跟随参考价时自动接收原生 Fast、Flex，手工价和本站销售倍率不变。缺池先看 `review` 的待确认、待启用、待定价和缺报价明细，再按站主决定操作。升级后要更新主机上的常驻同步器。
+
 先在部署主机运行新版 `scripts/sync.py once --target /absolute/path/cuai-relay`，查看 `selection_mode`、`changes` 和 `waiting_for_local_activation`。`all_authorized` 每轮发现未来新池；`enabled` 只同步原手选名单。站主要求持续跟随 CUAI 新增及减少的全部授权池时，运行 `scripts/sync.py follow-all --target /absolute/path/cuai-relay`，它保留已有排除项和定价模式，切换为自动发现并立即同步。已有 `enabled` 站点若要从下一轮开始发现未来新池、但暂时保持当前未选池不接入，运行 `scripts/sync.py follow-new --target /absolute/path/cuai-relay`；它先校验完整公开目录和公开参考价，再将当前未选池写入 `excluded`，之后自动发现未来新增池。之后运行 `install-service` 更新常驻同步器。
 
 用户已要求全部公开号池自动跟随时，接入或升级同轮完成 `follow-all` 和 `install-service`，核对 `selection_mode: all_authorized`、服务 `active: true` 和运行脚本摘要；不能只做一次同步或留下逐池手工建 Key 的步骤。保留明确的排除项与本站价卡、倍率、手动启停。模型能力参数独立同步；缺少本站售价的模型在 `waiting_for_local_pricing` 中报告，尚不开放路由。

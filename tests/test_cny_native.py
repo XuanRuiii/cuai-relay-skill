@@ -38,6 +38,8 @@ class NativeEpochClientTests(unittest.TestCase):
                 request = opened.call_args.args[0]
                 expected = None if method == "GET" else "cny-v1"
                 self.assertEqual(request.get_header("X-cuai-ledger-epoch"), expected)
+                self.assertEqual(request.get_header("X-cuai-relay-price-features"),
+                                 "service-tiers-v1" if path.startswith(sync.REFERENCE_PRICES_ROUTE) else None)
                 if payload is not None:
                     self.assertEqual(json.loads(request.data), payload)
 

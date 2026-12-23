@@ -2,7 +2,19 @@
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
-**Skill v1.5.4** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+**Skill v1.5.5** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+
+主站对旧同步器继续返回标准档人民币参考价，避免仅因存在 Fast 或 Flex 就把在售模型误判为无报价。旧同步器的附加档位沿用本站配置。v1.5.5 在跟随价模式下同步原生 Fast、Flex 倍率，标准价不重复乘 CUAI 倍率。手工定价、本站销售倍率和手工停用状态保留。
+
+已有人民币站点更新 Skill 后，在站点主机的新版 Skill 目录执行（替换为实际部署目录）：
+
+```bash
+python3 scripts/sync.py once --target /opt/cuai-relay
+python3 scripts/sync.py review --target /opt/cuai-relay
+python3 scripts/sync.py install-service --target /opt/cuai-relay
+```
+
+`once` 成功再用 root 运行 `install-service` 更新常驻同步器。`review` 读取最近成功同步结果：`pending_pools` 等待接入确认，`waiting_for_local_activation` 等待本站启用，`waiting_for_local_pricing` 等待本站定价，`unpriced_reference_models` 表示跟随价池缺少主站参考价，`unmapped_reference_models` 表示报价不能映射。恢复池、新池和已删 Key 仍由站主决定。无需重装运行包。
 
 v1.5.3 按站主在 CUAI 用户端可见且有权绑定的公开目录同步。`catalog_view` 为 `customer` 表示主站已支持用户端目录。`legacy` 表示主站仍在返回旧版目录，组合池及推理参数可能缺失。维护者可查看[主站补丁](server-patch/README.md)。
 
@@ -36,7 +48,7 @@ CUAI 端使用站主本人的用户授权接口，自动发现池，确认后创
 先在使用 Codex 的环境安装 Skill：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.4 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.5 --agent codex --scope user
 ```
 
 再在部署主机运行，将 `<skill-dir>` 换成 Skill 目录：

@@ -112,6 +112,8 @@ class Client:
 
     def call(self, method, path, payload=None, idem=None):
         headers = {"Accept": "application/json"}
+        if method == "GET" and path.split("?")[0] == REFERENCE_PRICES_ROUTE:
+            headers["X-CUAI-Relay-Price-Features"] = "service-tiers-v1"
         if method not in {"GET", "HEAD"}:
             headers["X-CUAI-Ledger-Epoch"] = LEDGER_EPOCH
         if self.token:
@@ -482,7 +484,7 @@ def checked_reference_prices(snapshot, catalog_snapshot):
             if price is None:
                 continue
             fields = {"currency", "billing_mode", "price_unit"}
-            optional = {"display_multiplier", "token_tiers", "request_tiers", "time_pricing",
+            optional = {"display_multiplier", "service_tiers", "token_tiers", "request_tiers", "time_pricing",
                         "image_input_price", "image_output_price", "default_request_price"}
             if (not isinstance(price, dict) or not fields <= price.keys() <= fields | optional
                     or price["currency"] != LEDGER_CURRENCY):
@@ -495,6 +497,12 @@ def checked_reference_prices(snapshot, catalog_snapshot):
             if unit is None or price["price_unit"] != unit:
                 raise ValueError("CUAI 公开报价的计费模式或单位不符。")
             token = mode == "token"
+            if "service_tiers" in price:
+                rates = price["service_tiers"]
+                if (not token or not isinstance(rates, dict)
+                        or not rates.keys() <= {"fast_multiplier", "flex_multiplier"}
+                        or any(not finite_price(n) or n <= 0 for n in rates.values())):
+                    raise ValueError("CUAI 公开服务档位倍率无效。")
             if ("display_multiplier" in price and
                     (not token or not finite_price(price["display_multiplier"]) or price["display_multiplier"] == 0)):
                 raise ValueError("CUAI 公开展示倍率不适用于此报价。")
@@ -570,7 +578,7 @@ def reference_pricing_plan(prices, preferred):
     return {"models": planned}, unmapped
 
 
-def reference_price_cards(source, prices, existing=()):
+def reference_price_cards(source, prices, existing=(), previous_public=()):
     cards = []
     replaced = {model["name"].lower() for model in prices["models"]
                 if reference_price_is_mappable(model["reference_price"])}
@@ -627,6 +635,13 @@ def reference_price_cards(source, prices, existing=()):
             card["per_request_price"] = price["default_request_price"]
         if token:
             card["use_custom_intervals"] = True
+            if "service_tiers" in price:
+                old_public = existing_model_card(previous_public, model["name"]) or {}
+                for field in ("fast_multiplier", "flex_multiplier"):
+                    if field in price["service_tiers"]:
+                        card[field] = price["service_tiers"][field]
+                    elif field in old_public and old_public[field] == card.get(field):
+                        card.pop(field, None)
         if price.get("time_pricing") is not None:
             card["time_pricing"] = price["time_pricing"]
         else:
@@ -1061,17 +1076,17 @@ def comparable_price_content(value):
 
 
 def apply_reference_prices(local, group, source, prices):
-    cards = reference_price_cards(source, prices, group.get("model_pricing") or [])
-    needs_intervals = any(card.get("use_custom_intervals") for card in cards)
-    desired_long_context = source.get("long_context_pricing_enabled")
-    if desired_long_context is None and needs_intervals:
-        desired_long_context = True
     management = local.call("GET", LOCAL_PRICING_ROUTE)
     matches = [item for item in management["groups"] if item["native_id"] == group["id"]]
     if len(matches) != 1 or matches[0]["id"] != group["name"]:
         raise ValueError("本站公开配置与托管号池不匹配。")
     current = matches[0]
     current_public = (current.get("pricing") or {}).get("public_price_cards") or []
+    cards = reference_price_cards(source, prices, group.get("model_pricing") or [], current_public)
+    needs_intervals = any(card.get("use_custom_intervals") for card in cards)
+    desired_long_context = source.get("long_context_pricing_enabled")
+    if desired_long_context is None and needs_intervals:
+        desired_long_context = True
     unmapped = [model["name"] for model in prices["models"]
                if model["reference_price"] is not None and not reference_price_is_mappable(model["reference_price"])]
     public_input = {"models": [model for model in prices["models"] if model["name"] not in unmapped]}
@@ -1741,6 +1756,14 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     if any(changes.values()):
         state["last_changes"] = changes
         state["last_change_at"] = state["last_success"]
+    state["waiting_for_local_activation"] = sorted(waiting)
+    state["waiting_for_local_pricing"] = sorted(waiting_for_local_pricing, key=lambda item: item["group_id"])
+    state["unmapped_reference_models"] = unmapped_reference_models
+    state["unpriced_reference_models"] = [
+        {"group_id": gid, "model": row["name"]}
+        for gid in sorted(keys) if state["groups"][gid]["price_mode"] == "follow_cuai_reference"
+        for row in reference_groups[gid]["models"] if row["reference_price"] is None
+    ]
     save_private(state_file, state)
     return {"updated_groups": changed, "selected_groups": sorted(selected),
             "catalog_view": state["catalog_view"],
@@ -1748,8 +1771,9 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             "unavailable_selected_groups": sorted(selected - keys.keys() - {
                 gid for gid, item in state["pending_pools"].items() if item["reason"] in ("new", "reopened")
             }),
-            "waiting_for_local_activation": sorted(waiting), "revision": snapshot["revision"],
-            "waiting_for_local_pricing": sorted(waiting_for_local_pricing, key=lambda item: item["group_id"]),
+            "waiting_for_local_activation": state["waiting_for_local_activation"], "revision": snapshot["revision"],
+            "waiting_for_local_pricing": state["waiting_for_local_pricing"],
+            "unpriced_reference_models": state["unpriced_reference_models"],
             "reference_revision": price_snapshot["revision"],
             "unpublished_price_dimensions": [
                 item for item in unpublished_price_dimensions(price_snapshot) if item["group_id"] in selected
@@ -2034,7 +2058,9 @@ def main():
             elif a.action == "review":
                 state = read_sync_state(target) or {}
                 result = {field: state.get(field) for field in
-                          ("catalog_view", "last_success", "last_change_at", "last_changes", "pending_pools")}
+                          ("catalog_view", "last_success", "last_change_at", "last_changes", "pending_pools",
+                           "waiting_for_local_activation", "waiting_for_local_pricing",
+                           "unmapped_reference_models", "unpriced_reference_models")}
             elif a.action == "join":
                 result = synchronize(target, accept=a.pool_id)
             elif a.action == "skip":
