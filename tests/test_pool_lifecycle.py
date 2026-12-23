@@ -145,6 +145,36 @@ class PoolLifecycleTests(TestCase):
         self.assertEqual(result["waiting_for_local_activation"], [])
         self.assert_local_data_preserved(group)
 
+    def test_renamed_pool_returns_with_changed_settings_after_legacy_withdrawal(self):
+        group, account = self.prepare_active_pool()
+        self.snapshot["groups"] = []
+        self.run_remote_sync()
+        state_file = self.target / sync.STATE
+        state = json.loads(state_file.read_text())
+        state["groups"][POOL].pop("source_name", None)
+        sync.save_private(state_file, state)
+        self.snapshot["groups"] = [public_pool(name="Claude cursor", allow_image_generation=True)]
+        result, _ = self.run_remote_sync()
+        self.assertEqual(result["waiting_for_local_activation"], [])
+        self.assertEqual((group["status"], account["status"]), ("active", "active"))
+        self.assertEqual(group["description"], "Claude cursor")
+        self.assertTrue(group["allow_image_generation"])
+        self.assert_local_data_preserved(group)
+        self.local.writes.clear()
+        self.run_remote_sync()
+        self.assertEqual(self.local.writes, [])
+
+    def test_renaming_does_not_reactivate_locally_edited_group(self):
+        group, _ = self.prepare_active_pool()
+        self.snapshot["groups"] = []
+        self.run_remote_sync()
+        self.local.call("PUT", f"/api/v1/admin/groups/{group['id']}", {"description": "Local label"})
+        self.snapshot["groups"] = [public_pool(name="Claude cursor", allow_image_generation=True)]
+        result, _ = self.run_remote_sync()
+        self.assertEqual(result["waiting_for_local_activation"], [POOL])
+        self.assertEqual((group["status"], group["description"]), ("inactive", "Local label"))
+        self.assert_local_data_preserved(group)
+
     def test_manual_disable_survives_withdrawal_and_reappearance(self):
         for disabled in ("group", "account", "both"):
             with self.subTest(disabled=disabled):

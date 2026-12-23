@@ -1123,6 +1123,7 @@ def initialize_public_catalog(target, groups_by_id, managed):
     specification = {
         "groups": {group_id: group["name"] for group_id, group in groups_by_id.items()},
         "managed": {group_id: {"name": source["name"][:128].rstrip(), "platform": source["platform"],
+                              "previous_name": source.get("previous_name", source["name"])[:128].rstrip(),
                               "models": [model["name"] for model in source["models"]]} if source else {"models": []}
                     for group_id, source in managed.items()},
     }
@@ -1183,6 +1184,9 @@ BEGIN
                 COALESCE(spec->>'name', 'AI ' || upper(right(public_id, 4))));
         END IF;
         IF spec ? 'models' THEN
+            IF spec ? 'name' AND entry->>'public_name' = spec->>'previous_name' THEN
+                entry := entry || jsonb_build_object('name', spec->>'name', 'public_name', spec->>'name');
+            END IF;
             entry := jsonb_build_object('name', entry->>'public_name', 'platform', spec->'platform',
                 'pool_type', 'stable', 'catalog_models', spec->'models') || entry;
             models := spec->'models';
@@ -1234,6 +1238,10 @@ def ensure_local_group(local, groups_by_id, name, source, link, state_file, stat
     settings = public_group_settings(source)
     previous = link.get("public_group_settings") or {}
     updates = {field: value for field, value in settings.items() if group.get(field) != value}
+    # v1.5.1 recorded the initial source name only in the group description.
+    old_name = link.setdefault("source_name", group.get("description") or source["name"])
+    if old_name != source["name"] and group.get("description") == old_name:
+        updates["description"] = source["name"]
     defaults = public_group_setting_defaults()
     for field, old_value in list(previous.items()):
         if field not in defaults:
@@ -1248,10 +1256,14 @@ def ensure_local_group(local, groups_by_id, name, source, link, state_file, stat
             # Preserve that local change and stop tracking this field.
             previous.pop(field, None)
     if updates:
+        auto_disabled = group["status"] == "inactive" and link.get("group_disabled_at") == group["updated_at"]
+        save_private(state_file, state)
         group = update_local(local, "groups", group, updates)
         groups_by_id[group["id"]] = group
         if any(group.get(field) != value for field, value in updates.items()):
             raise RuntimeError("本站未确认公开分组设置已写入。")
+        if auto_disabled and group["status"] == "inactive":
+            link["group_disabled_at"] = group["updated_at"]
     for field, value in settings.items():
         previous[field] = value
     link["public_group_settings"] = previous
@@ -1606,7 +1618,11 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
                 # Older managed groups can still be missing an identity after
                 # deselection. Repair the index without giving them a listing.
                 managed[group["id"]] = sources[gid] if gid in prepared else None
+                if gid in prepared and link["source_name"] != sources[gid]["name"]:
+                    managed[group["id"]] = dict(sources[gid], previous_name=link["source_name"])
         initialized = initialize_public_catalog(target, groups_by_id, managed)
+        for gid in prepared:
+            state["groups"][gid]["source_name"] = sources[gid]["name"]
     for gid, key in keys.items():
         source = sources[gid]
         group, link, name, created = prepared[gid]
