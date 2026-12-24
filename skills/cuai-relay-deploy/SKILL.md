@@ -16,7 +16,7 @@ license: MIT
 
 ## 号池变更提示
 
-每次接入、升级或排查同步后，读 `pending_pools` 和 `changes`，把待确认的公开名称、模型、原因及“接入 / 跳过”选项告诉站主。新池、恢复池和已删除 Key 必须先由站主决定。运行 `scripts/sync.py review --target 安装目录` 查看待办及最近一次非空变更。只对站主选定的公开 ID 执行 `join` 或 `skip`，命令均需 `--target 安装目录 --pool-id 公开ID`。已删 Key 需本人重新授权后再 `join`，先说明更换安装授权影响其他已接入池的 Key；见[号池待确认](references/sync-api.md#号池待确认)。
+每次接入、升级或排查同步后，读 `pending_pools` 和 `changes`，把待确认的公开名称、模型、原因及“接入 / 跳过”选项告诉站主。新池、恢复池和已删除 Key 必须先由站主决定。运行 `scripts/sync.py review --target 安装目录` 查看待办及最近一次非空变更。只对站主选定的公开 ID 执行 `join` 或 `skip`，命令均需 `--target 安装目录 --pool-id 公开ID`。`deleted` 由站主本人用 `renew` 单池续接，不换整站授权；`protocol_changed` 须先用 `adopt --local-group-id 数字` 预览，站主明确确认目标后才能加 `--confirm`；见[号池待确认](references/sync-api.md#号池待确认)。
 
 已接入池改名、增减模型、推理能力和公开参数自动跟随并提示。撤权或下架立即停用。后台轮询将提示写入服务日志。对已同步但缺价或未启用的池，明确告诉站主还要在本站设置售价或启用。不要展示供应商连接、令牌或本地密钥。
 
@@ -29,7 +29,7 @@ license: MIT
 
 每个 CUAI 号池对应的本站托管账号并发上限统一为 `9999`；新建时写入，已有托管账号在下次同步时校正并核对保存结果。下游在 CUAI 的实际消费作为采购成本，站主自行设置售价和倍率，并在本站模型广场展示。
 
-托管 OpenAI／Anthropic 连接默认开启对应协议的透传；旧连接缺少该字段时补齐，站主明确关闭的设置保留。Gemini 使用目录声明的原生协议。更新模型 Key 或入口地址时保留已有模型映射、协议和请求头设置；不把旧密钥或脱敏占位值写回。透传配置不代表模型能力或回答质量已经验收。
+新建 OpenAI 连接可配置 `openai_passthrough_default`；旧账号未设透传就保持未设，明确关闭也保留。Gemini 使用目录基础型号，推理档位单独设置，不向原生接口拼接 Antigravity 后缀。更新模型 Key 或入口地址时保留已有模型映射、协议和请求头设置；不把旧密钥或脱敏占位值写回。透传配置不代表模型能力或回答质量已经验收。
 
 同步器通过 `catalog?include_model_capabilities=true&catalog_view=customer` 读取主站公开的推理档位、默认档位、输入模态、上下文与输出 Token 上限，写入本站托管账号的能力快照。主站未声明的字段不清空旧值，本站管理员后来手动改过的值保留。`ultra` 单独记录为客户端工作流，不作为 API 推理档位。配套运行包 2.3.0-cny1 消费推理、默认档位、图片输入、上下文与最大输出上限，保留 `persistent`。旧 2.2.0 的运行包限制需要换包才能修复，详见[参数覆盖与运行版兼容](references/sync-api.md#参数覆盖与运行版兼容)。
 
@@ -39,7 +39,7 @@ license: MIT
 
 同一公开 ID 改名或撤下后重新开放时，按 ID 核对托管分组。v1.5.2 起，配套 Compose 站点会更新仍沿用旧名的公开名称，保留站主自定义公开别名。同步器自行写入新参数不会阻止原可售池恢复。旧版若已丢失自动停用标记，无法区分站主手动停用，需由站主核对 `waiting_for_local_activation`、售价和模型后启用原池，无需重建 Key。
 
-v1.5.5 跟随参考价时自动接收原生 Fast、Flex，手工价和本站销售倍率不变。缺池先看 `review` 的待确认、待启用、待定价和缺报价明细，再按站主决定操作。升级后要更新主机上的常驻同步器。
+v1.5.6 支持在原生账号管理中保留原组并多选站主自建组，同一托管连接无需复制 Key。手填单价先设 `manual`，用原生分组模型定价，保留三位小数，不对每 Token 金额截断。跟随参考价时自动接收原生 Fast、Flex，手工价和本站销售倍率不变。缺池先看 `review` 的待确认、待启用、待定价和缺报价明细，再按站主决定操作。升级后要更新主机上的常驻同步器。
 
 先在部署主机运行新版 `scripts/sync.py once --target /absolute/path/cuai-relay`，查看 `selection_mode`、`changes` 和 `waiting_for_local_activation`。`all_authorized` 每轮发现未来新池；`enabled` 只同步原手选名单。站主要求持续跟随 CUAI 新增及减少的全部授权池时，运行 `scripts/sync.py follow-all --target /absolute/path/cuai-relay`，它保留已有排除项和定价模式，切换为自动发现并立即同步。已有 `enabled` 站点若要从下一轮开始发现未来新池、但暂时保持当前未选池不接入，运行 `scripts/sync.py follow-new --target /absolute/path/cuai-relay`；它先校验完整公开目录和公开参考价，再将当前未选池写入 `excluded`，之后自动发现未来新增池。之后运行 `install-service` 更新常驻同步器。
 

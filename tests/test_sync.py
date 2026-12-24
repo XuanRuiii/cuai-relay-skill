@@ -350,6 +350,107 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "并发上限为 9999"):
             self.run_sync()
 
+    def test_unix_expiry_and_new_openai_policy(self):
+        (self.target / sync.SELECTION).write_text(json.dumps({"enabled": [POOL], "openai_passthrough_default": False}))
+        call = self.local.call
+
+        def runtime(method, path, payload=None, idem=None):
+            data = call(method, path, payload, idem)
+            if method == "GET" and "/accounts/" in path:
+                data["expires_at"] = 1
+            return data
+
+        with patch.object(self.local, "call", side_effect=runtime):
+            self.run_sync()
+        self.assertIsNone(self.local.accounts[0]["expires_at"])
+        self.assertIs(self.local.accounts[0]["extra"]["openai_passthrough"], False)
+        self.run_remote_sync(follow_new=True)
+        self.assertFalse(json.loads((self.target / sync.SELECTION).read_text())["openai_passthrough_default"])
+
+    def test_other_expiry_values_never_clear_the_guard(self):
+        call = self.local.call
+
+        def edited(method, path, payload=None, idem=None):
+            data = call(method, path, payload, idem)
+            if method == "GET" and "/accounts/" in path:
+                self.local.accounts[0]["expires_at"] = data["expires_at"] = True
+            return data
+
+        with patch.object(self.local, "call", side_effect=edited), self.assertRaises(ValueError):
+            self.run_sync()
+        for wrong in (2, 1.0, "1970-01-01T00:00:01.000000001Z", "1"):
+            self.local.accounts[0]["expires_at"] = wrong
+            with self.assertRaises(ValueError):
+                self.run_sync()
+            self.assertEqual(self.local.accounts[0]["expires_at"], wrong)
+
+    def test_extra_native_group_keeps_owner_prices_and_remains_independent(self):
+        self.run_sync()
+        own = self.local.call("POST", "/api/v1/admin/groups", {"name": "own", "platform": "openai",
+                              "model_pricing": [{"models": ["model-a"], "input_price": .123 / 1e6,
+                                                 "output_price": 3.456 / 1e6}], "rate_multiplier": .123})
+        account = self.local.accounts[0]
+        account["group_ids"].insert(0, own["id"])
+        self.run_sync()
+        self.assertEqual(account["status"], "active")
+        self.assertEqual(self.local.groups[0]["status"], "inactive")
+        self.assertEqual(account["group_ids"], [2, 1])
+        self.assertEqual(self.run_sync()["updated_groups"], 0)
+        self.select()
+        self.run_sync()
+        self.assertEqual(account["status"], "inactive")
+        self.assertEqual(self.local.groups[1], own)
+
+    def test_protocol_change_requires_target_and_preserves_local_group(self):
+        self.run_remote_sync()
+        self.activate_locally()
+        self.run_remote_sync()
+        self.snapshot["groups"][0]["platform"] = "gemini"
+        result, _ = self.run_remote_sync()
+        self.assertEqual(result["pending_pools"][POOL]["reason"], "protocol_changed")
+        self.assertEqual(self.local.accounts[0]["status"], "inactive")
+        with self.assertRaisesRegex(ValueError, "协议"):
+            self.run_remote_sync(accept=POOL)
+        own = self.local.call("POST", "/api/v1/admin/groups", {"name": "existing", "platform": "gemini",
+                              "rate_multiplier": 1.123, "model_allowlist": {"enabled": True, "models": ["model-a"]},
+                              "model_pricing": [{"models": ["model-a"], "input_price": .123e-6, "output_price": 3.456e-6}]})
+        plan, _ = self.run_remote_sync(accept=POOL, adopt=own["id"])
+        self.assertFalse(plan["confirmed"])
+        self.assertEqual(len(self.local.accounts), 1)
+        self.run_remote_sync(accept=POOL, adopt=own["id"], confirm=True)
+        self.run_remote_sync()
+        self.assertEqual(self.local.accounts[1]["group_ids"], [own["id"]])
+        self.assertEqual(self.local.accounts[1]["status"], "active")
+        self.assertEqual(self.local.groups[1], own)
+        self.snapshot["groups"].clear()
+        self.run_remote_sync()
+        self.assertEqual(self.local.groups[1], own)
+        self.assertEqual(self.local.accounts[1]["status"], "inactive")
+
+    def test_deleted_key_renewal_uses_first_party_session_only_on_confirmation(self):
+        self.run_remote_sync()
+        self.keys["keys"] = [{"group_id": POOL, "status": "deleted", "expires_at": None}]
+        self.run_remote_sync()
+        sync.save_private(self.target / sync.AUTHORIZATION, {"id": 9, "token": SYNC_TOKEN})
+        owner = Mock()
+        owner.call.return_value = {"group_id": POOL, "renewed": True}
+        with patch.object(sync, "owner_session", return_value=(owner, "/api/v1/relay/authorizations")):
+            self.run_remote_sync()
+            owner.call.assert_not_called()
+            self.keys["keys"] = [model_key()]
+            result, _ = self.run_remote_sync(accept=POOL, renew=(None, "native"))
+        owner.call.assert_called_once_with("POST", "/api/v1/relay/authorizations/9/pools/" + POOL + "/renew", {})
+        self.assertEqual(result["pending_pools"], {})
+
+    def test_gemini_native_import_uses_published_base_and_separate_effort(self):
+        base = "gemini-4-argon"
+        self.snapshot["groups"] = [public_pool(models=(base, base + "-medium"), platform="gemini")]
+        self.snapshot["groups"][0]["models"][0]["reasoning_efforts"] = ["medium", "high"]
+        self.run_sync()
+        source = self.initialize_public_catalog.call_args.args[2][1]
+        self.assertEqual(source["models"], [{"name": base, "reasoning_efforts": ["medium", "high"]}])
+        self.assertEqual(len(self.snapshot["groups"][0]["models"]), 2)
+
     def test_new_connection_is_born_expired_then_atomically_paused_before_expiry_clear(self):
         self.run_sync()
         account_writes = [(method, payload) for method, path, payload in self.local.writes

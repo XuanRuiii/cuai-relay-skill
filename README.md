@@ -2,7 +2,9 @@
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
-**Skill v1.5.5** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+**Skill v1.5.6** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+
+v1.5.6 支持在 Sub2API 账号管理中保留原绑定并多选同协议自建组，一把托管 Key 可以服务多个组。每组可独立手填三位小数价格。旧 OpenAI 账号不再补开透传。已删除 Key 支持站主单池续接，协议变化需确认同协议目标。详见[操作说明](skills/cuai-relay-deploy/references/sync-api.md#号池待确认)。
 
 主站对旧同步器继续返回标准档人民币参考价，避免仅因存在 Fast 或 Flex 就把在售模型误判为无报价。旧同步器的附加档位沿用本站配置。v1.5.5 在跟随价模式下同步原生 Fast、Flex 倍率，标准价不重复乘 CUAI 倍率。手工定价、本站销售倍率和手工停用状态保留。
 
@@ -48,7 +50,7 @@ CUAI 端使用站主本人的用户授权接口，自动发现池，确认后创
 先在使用 Codex 的环境安装 Skill：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.5 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.6 --agent codex --scope user
 ```
 
 再在部署主机运行，将 `<skill-dir>` 换成 Skill 目录：
@@ -118,7 +120,7 @@ CUAI 参考价已经包含 CUAI 展示倍率，本站销售倍率另行应用。
 
 v1.5.4 的 `once`、`watch` 输出 `pending_pools`，包含公开名称、公开 ID、模型、原因和处理提示。新池、恢复开放的池和已删除托管 Key 的池等待站主决定。已接入池继续同步改名、模型和公开参数并记录变化；撤池、撤权或移除模型立即收回相应路由。手工价和本站倍率保留。
 
-从 Skill 目录运行 `python3 scripts/sync.py review --target /opt/cuai-relay`。选 `join` 接入或 `skip` 跳过。`deleted` 需要站主重新授权后再确认。详见[接入决定与重新授权](skills/cuai-relay-deploy/references/sync-api.md#号池待确认)。
+从 Skill 目录运行 `python3 scripts/sync.py review --target /opt/cuai-relay`。选 `join` 接入或 `skip` 跳过。`deleted` 用 `renew` 单池续接；换协议用 `adopt` 预览后指定同协议组。详见[接入决定与重新授权](skills/cuai-relay-deploy/references/sync-api.md#号池待确认)。
 
 ## 同步结果
 
@@ -151,7 +153,7 @@ python3 <skill-dir>/scripts/sync.py follow-new --target /opt/cuai-relay
 
 该命令先完整校验公开目录和公开参考价，再写入 `all_authorized` 与当前排除项；任一上游请求失败时保留原 `enabled` 文件。之后运行 `install-service` 将新版同步脚本更新到后台服务。
 
-撤池或失去可用 Key 时，新版同时清空托管分组模型路由、账号模型列表及公开目录。OpenAI／Anthropic 托管连接缺少透传配置时自动补齐，保留站主明确关闭的设置；轮换 Key 保留现有非敏感连接配置。
+撤池或失去可用 Key 时，新版同时清空托管分组模型路由、账号模型列表及公开目录。旧 OpenAI 账号透传保持原样，新建默认值可配置；轮换 Key 保留现有非敏感连接配置。
 
 ## 已有站点升级
 

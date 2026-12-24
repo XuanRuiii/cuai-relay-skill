@@ -86,6 +86,40 @@ class ReferencePriceTests(unittest.TestCase):
         return sync.import_snapshot(self.target, self.catalog, prices, self.local, self.at,
                                     state, selected, sources, keys, modes)
 
+    def test_claude_native_aliases_merge_and_conflict_without_touching_gpt(self):
+        names = ["claude-sonnet-4.6", "claude-sonnet-4-6", "gpt-6.3", "gpt-6-3"]
+        self.catalog["groups"][0] = public_pool(models=names, platform="anthropic")
+        self.prices = reference_prices(self.catalog)
+        for row in self.prices["groups"][0]["models"]:
+            row["reference_price"] = copy.deepcopy(TOKEN_PRICE)
+        self.run_sync()
+        self.assertEqual(len(self.local.groups[0]["model_pricing"]), 3)
+        self.assertEqual(self.run_sync()["updated_groups"], 0)
+        self.prices["groups"][0]["models"][0]["reference_price"]["token_tiers"][0]["input_price"] = 1
+        result = self.run_sync()
+        self.assertEqual([m["model"] for m in result["unmapped_reference_models"]], names[:2])
+        self.assertEqual(self.local.groups[0]["model_allowlist"]["models"], names[2:])
+
+    def test_missing_or_null_one_hour_price_preserves_card_and_interval_zero_replaces(self):
+        self.run_sync()
+        tier = self.prices["groups"][0]["models"][0]["reference_price"]["token_tiers"][0]
+        del tier["cache_write_1h_price"]
+        for cards in [self.local.groups[0]["model_pricing"], self.local.public_cards[1]]:
+            cards[0]["intervals"][0]["cache_write_1h_price"] = None
+        self.run_sync()
+        tier["input_price"] = 21
+        tier["cache_write_1h_price"] = None
+        self.run_sync()
+        for cards in [self.local.groups[0]["model_pricing"], self.local.public_cards[1]]:
+            self.assertEqual(cards[0]["cache_write_1h_price"], 40e-6)
+            self.assertIsNone(cards[0]["intervals"][0]["cache_write_1h_price"])
+        tier["cache_write_1h_price"] = 0
+        self.run_sync()
+        for cards in [self.local.groups[0]["model_pricing"], self.local.public_cards[1]]:
+            self.assertEqual(cards[0]["cache_write_1h_price"], 0)
+            self.assertEqual(cards[0]["intervals"][0]["cache_write_1h_price"], 0)
+        self.assertEqual(self.run_sync()["updated_groups"], 0)
+
     def test_new_pool_follows_public_price_once_and_waits_for_owner_activation(self):
         result = self.run_sync()
         group = self.local.groups[0]

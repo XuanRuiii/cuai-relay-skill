@@ -186,12 +186,7 @@ def preflight(target, downstream_url=None):
     return {"upstream_route": 401, "downstream_route": 401, "authenticated_sync_verified": False}
 
 
-def authorize(target, session_file, days, readonly=False, session_kind=None, installation_name=None):
-    if installation_name is None:
-        marker = target / MARKER
-        if not marker.is_file():
-            raise RuntimeError("手工安装的站点需要提供稳定的 --installation-name。")
-        installation_name = json.loads(marker.read_text())["project_name"]
+def owner_session(session_file, session_kind):
     if session_file is not None:
         with session_file.open() as stream:
             mode = os.fstat(stream.fileno()).st_mode
@@ -208,6 +203,16 @@ def authorize(target, session_file, days, readonly=False, session_kind=None, ins
         raise ValueError("需要有效的 CUAI 登录令牌与 browser/native 会话类型。")
     client = Client(BASE, session["access_token"])
     route = "/api/user/relay/authorizations" if kind == "browser" else "/api/v1/relay/authorizations"
+    return client, route
+
+
+def authorize(target, session_file, days, readonly=False, session_kind=None, installation_name=None):
+    if installation_name is None:
+        marker = target / MARKER
+        if not marker.is_file():
+            raise RuntimeError("手工安装的站点需要提供稳定的 --installation-name。")
+        installation_name = json.loads(marker.read_text())["project_name"]
+    client, route = owner_session(session_file, session_kind)
     auth = client.call("POST", route, {
         "name": installation_name, "manage_keys": not readonly, "expires_in_days": days,
     })
@@ -532,12 +537,18 @@ def checked_reference_prices(snapshot, catalog_snapshot):
     return snapshot
 
 
+def pricing_name(name):
+    # Match Sub2API normalizeChannelPricingModelName, not its request router.
+    name = name.strip().lower()
+    return name.replace(".", "-") if name.startswith("claude-") else name
+
+
 def existing_model_card(cards, name):
-    name = name.lower()
+    name = pricing_name(name)
     wildcard = None
     for card in cards:
         for pattern in card["models"]:
-            pattern = pattern.lower()
+            pattern = pricing_name(pattern)
             if pattern == name:
                 return card
             if pattern.endswith("*") and name.startswith(pattern[:-1]) and wildcard is None:
@@ -557,7 +568,7 @@ def reference_price_is_mappable(price):
 def reference_pricing_plan(prices, preferred):
     by_model = {}
     for row in prices["models"]:
-        by_model.setdefault(row["name"].lower(), []).append(row)
+        by_model.setdefault(pricing_name(row["name"]), []).append(row)
 
     planned, unmapped = [], []
     for spellings in by_model.values():
@@ -567,8 +578,8 @@ def reference_pricing_plan(prices, preferred):
             continue
         # The downstream pricing table matches model names case-insensitively.
         # Compare the actual published prices. The display multiplier is already included.
-        basis = [{key: value for key, value in row["reference_price"].items()
-                  if key != "display_multiplier"} for row in quoted]
+        basis = [comparable_price_content({key: value for key, value in row["reference_price"].items()
+                                           if key != "display_multiplier"}) for row in quoted]
         if not reference_price_is_mappable(quoted[0]["reference_price"]) or any(
             price != basis[0] for price in basis[1:]
         ):
@@ -580,10 +591,10 @@ def reference_pricing_plan(prices, preferred):
 
 def reference_price_cards(source, prices, existing=(), previous_public=()):
     cards = []
-    replaced = {model["name"].lower() for model in prices["models"]
+    replaced = {pricing_name(model["name"]) for model in prices["models"]
                 if reference_price_is_mappable(model["reference_price"])}
     for old in existing:
-        remaining = [model for model in old["models"] if model.lower() not in replaced]
+        remaining = [model for model in old["models"] if pricing_name(model) not in replaced]
         if remaining:
             retained = copy.deepcopy(old)
             retained["models"] = remaining
@@ -626,7 +637,7 @@ def reference_price_cards(source, prices, existing=(), previous_public=()):
         first = card["intervals"][0] if card["intervals"] else {}
         for field in ("input_price", "output_price", "cache_read_price", "cache_write_price",
                       "cache_write_1h_price"):
-            if field in first:
+            if first.get(field) is not None and (field != "cache_write_1h_price" or tiers[0].get(field) is not None):
                 card[field] = first[field]
         for field in ("image_input_price", "image_output_price"):
             if price.get(field) is not None:
@@ -680,13 +691,15 @@ def read_selection_config(target, state):
         return {"enabled": [], "price_modes": {}}
     if not isinstance(selection, dict):
         raise ValueError("cuai-relay-pools.json 必须是号池选择配置。")
+    if "openai_passthrough_default" in selection and type(selection["openai_passthrough_default"]) is not bool:
+        raise ValueError("openai_passthrough_default 必须是布尔值。")
     if "mode" in selection:
         if (selection["mode"] != "all_authorized"
-                or not {"mode", "excluded"} <= selection.keys() <= {"mode", "excluded", "price_modes"}):
+                or not {"mode", "excluded"} <= selection.keys() <= {"mode", "excluded", "price_modes", "openai_passthrough_default"}):
             raise ValueError("自动发现配置须使用 all_authorized 和 excluded。")
         field = "excluded"
     else:
-        if not {"enabled"} <= selection.keys() <= {"enabled", "price_modes"}:
+        if not {"enabled"} <= selection.keys() <= {"enabled", "price_modes", "openai_passthrough_default"}:
             raise ValueError("手选配置须包含 enabled。")
         field = "enabled"
     if (not isinstance(selection[field], list)
@@ -961,6 +974,19 @@ def read_sync_state(target):
     return state
 
 
+def native_import(group):
+    if group["platform"] != "gemini":
+        return group
+    names = {m["name"] for m in group["models"]}
+    models = []
+    for model in group["models"]:
+        base, _, effort = model["name"].rpartition("-")
+        if base.startswith("gemini-") and base in names and effort in {"low", "medium", "high"}:
+            continue  # Native Gemini uses the published base ID and its separate reasoning settings.
+        models.append(model)
+    return dict(group, models=models)
+
+
 def prepare_snapshot(target, snapshot, state=None, selection=None):
     checked_catalog(snapshot)
     if state is None:
@@ -973,7 +999,7 @@ def prepare_snapshot(target, snapshot, state=None, selection=None):
         selection = read_selection_config(target, state)
     selected = ({group["id"] for group in snapshot["groups"]} - set(selection["excluded"])
                 if selection.get("mode") == "all_authorized" else set(selection["enabled"]))
-    active_sources = {g["id"]: g for g in snapshot["groups"] if g["id"] in selected and g["models"]}
+    active_sources = {g["id"]: native_import(g) for g in snapshot["groups"] if g["id"] in selected and g["models"]}
     return state, selected, active_sources, selection["price_modes"]
 
 
@@ -1047,6 +1073,12 @@ def update_group_routing(local, group, changes):
     return saved
 
 
+def local_models(group, source):
+    allowlist = group.get("model_allowlist") or {}
+    return priced_models(group, [m["name"] for m in source["models"]
+                                 if not allowlist.get("enabled") or m["name"] in allowlist.get("models", [])])
+
+
 def priced_models(group, offered):
     # Exact prices explicitly configured in this downstream group. New public
     # aliases never receive the CUAI purchase price or an unrelated fallback.
@@ -1092,10 +1124,20 @@ def apply_reference_prices(local, group, source, prices):
     public_input = {"models": [model for model in prices["models"] if model["name"] not in unmapped]}
     # Preserve untouched public cards, while the changed models contain only
     # the monetary dimensions CUAI actually published.
-    public_cards = reference_price_cards(source, public_input)
-    changed = {model["name"].lower() for model in public_input["models"]}
+    # Carry only previously public one-hour prices, never private sale fields.
+    changed = {pricing_name(model["name"]) for model in public_input["models"]}
+    quoted_names = {pricing_name(m["name"]) for m in public_input["models"] if m["reference_price"] is not None}
+    prior_hours = []
     for card in current_public:
-        retained = [model for model in card["models"] if model.lower() not in changed]
+        names = [name for name in card["models"] if pricing_name(name) in quoted_names]
+        if not names or card.get("billing_mode", "token") != "token":
+            continue
+        prior_hours.append({"models": names, "cache_write_1h_price": card.get("cache_write_1h_price"),
+                            "intervals": [{k: tier[k] for k in ("min_tokens", "max_tokens", "cache_write_1h_price")
+                                           if k in tier} for tier in card.get("intervals") or []]})
+    public_cards = reference_price_cards(source, public_input, prior_hours)
+    for card in current_public:
+        retained = [model for model in card["models"] if pricing_name(model) not in changed]
         if retained:
             item = copy.deepcopy(card)
             item["models"] = retained
@@ -1187,6 +1229,13 @@ BEGIN
         spec := plan->'managed'->native.id::text;
         IF jsonb_typeof(entry) <> 'object' THEN
             RAISE EXCEPTION 'CUAI relay catalog entry must be an object';
+        END IF;
+        -- A new native group has no console metadata yet. Reuse migration
+        -- 253's identity scheme, hidden until the owner publishes it.
+        IF spec IS NULL AND NOT (catalog ? native.name) THEN
+            public_id := 'svc_' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 24);
+            entry := jsonb_build_object('public_id', public_id, 'public_name', 'AI ' || upper(right(public_id, 4)),
+                                        'visible', false);
         END IF;
         public_id := entry->>'public_id';
         IF public_id IS NULL OR public_id !~ '^svc_[0-9a-f]{{24}}$' THEN
@@ -1306,11 +1355,11 @@ def ensure_local_group(local, groups_by_id, name, source, link, state_file, stat
 
 
 def ensure_local_account(local, accounts_by_id, group, source, name, owner, models, key, link, state_file, state,
-                         activate=True):
+                         activate=True, openai_default=True):
     credential = {"base_url": BASE, "api_key": key}
     extra = {"cuai_relay_source": owner, "cuai_models": models}
     passthrough = {"anthropic": "anthropic_passthrough", "openai": "openai_passthrough"}.get(source["platform"])
-    if passthrough:
+    if passthrough == "anthropic_passthrough":
         extra[passthrough] = True
     fingerprint = hashlib.sha256(key.encode()).hexdigest()
     account = accounts_by_id.get(link["account_id"])
@@ -1318,8 +1367,10 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     if link["account_id"] is None:
         account = next((item for item in accounts_by_id.values() if item["name"] == name), None)
         if account is None:
-            if not activate and group["status"] != "inactive":
+            if not activate and group["status"] != "inactive" and not link.get("local_group"):
                 raise RuntimeError("未定价的新连接须先停用所属号池。")
+            if passthrough == "openai_passthrough":
+                extra[passthrough] = openai_default
             link["account_initializing"] = True
             save_private(state_file, state)
             result = local.call("POST", "/api/v1/admin/accounts", {
@@ -1339,14 +1390,17 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
         accounts_by_id[account["id"]] = account
         save_private(state_file, state)
     if (account is None or account["platform"] != source["platform"] or account["type"] != "apikey"
-            or account.get("group_ids") != [group["id"]]
+            or group["id"] not in (account.get("group_ids") or [])
+            or (link.get("account_initializing") and account["group_ids"] != [group["id"]])
             or (account.get("extra") or {}).get("cuai_relay_source") != owner):
         raise ValueError("本地连接已删除或关联发生变更，需要核对本站映射。")
     initialized = False
     if link.get("account_initializing"):
         expiry = account.get("expires_at")
         if expiry is not None:
-            if contract_timestamp(expiry) != dt.datetime.fromtimestamp(1, dt.timezone.utc):
+            if not ((type(expiry) is int and expiry == 1) or
+                    (isinstance(expiry, str) and re.fullmatch(r"[0-9-]+T[0-9:]+(?:\.0+)?(?:Z|[+-]\d\d:\d\d)", expiry)
+                     and contract_timestamp(expiry) == dt.datetime.fromtimestamp(1, dt.timezone.utc))):
                 raise ValueError("初始化连接的临时过期时间已被修改，请核对本站映射。")
             # The existing create endpoint commits an account before binding
             # groups. Expiry protects that interval; this single UPDATE makes
@@ -1367,8 +1421,6 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
     desired = {**existing, **extra}
     if passthrough in existing:
         desired[passthrough] = existing[passthrough]
-    elif passthrough == "openai_passthrough" and "openai_oauth_passthrough" in existing:
-        desired[passthrough] = existing["openai_oauth_passthrough"]
     # A reconnect of an RC3 public-ID mapping can retain local sale cards,
     # while obsolete automatically imported CUAI cost metadata is discarded.
     desired.pop("cuai_upstream_cost_pricing", None)
@@ -1395,7 +1447,7 @@ def ensure_local_account(local, accounts_by_id, group, source, name, owner, mode
         accounts_by_id[account["id"]] = account
     if account.get("concurrency") != MANAGED_ACCOUNT_CONCURRENCY:
         raise RuntimeError("本站未确认 CUAI 托管连接的并发上限为 9999。")
-    if passthrough and (account.get("extra") or {}).get(passthrough) != desired[passthrough]:
+    if passthrough and (account.get("extra") or {}).get(passthrough) != desired.get(passthrough):
         raise RuntimeError("本站未确认 CUAI 托管连接的透传设置。")
     if not activate:
         if account["status"] != "inactive":
@@ -1494,11 +1546,12 @@ def stop_local(local, records, resource, link, identifier, flag, state_file, sta
 def stop_managed_pool(local, groups, accounts, gid, link, state_file, state, *, clear_capabilities=True):
     group = groups.get(link["group_id"])
     account = accounts.get(link["account_id"])
-    if group and group["name"] != managed_name(state["user_id"], gid):
+    owned = not link.get("local_group")
+    if owned and group and group["name"] != managed_name(state["user_id"], gid):
         raise ValueError("本地号池归属发生变更，需要核对本站映射。")
-    group_stopped = stop_local(local, groups, "groups", link, "group_id",
+    group_stopped = owned and stop_local(local, groups, "groups", link, "group_id",
                                "group_disabled_at", state_file, state)
-    if account and (account["type"] != "apikey" or account.get("group_ids") != [link["group_id"]]
+    if account and (account["type"] != "apikey" or link["group_id"] not in (account.get("group_ids") or [])
                     or (account.get("extra") or {}).get("cuai_relay_source") != {
                         "user_id": state["user_id"], "group_id": gid,
                     }):
@@ -1510,6 +1563,8 @@ def stop_managed_pool(local, groups, accounts, gid, link, state_file, state, *, 
             ("groups", groups, "group_id", "group_disabled_at"),
             ("accounts", accounts, "account_id", "account_disabled_at")):
         record = records.get(link[identifier])
+        if resource == "groups" and not owned:
+            continue
         if record is None:
             continue
         if resource == "groups":
@@ -1616,9 +1671,16 @@ def pool_review(state, sources, selection, accept=None, initial_selection=()):
     previous = state.get("upstream_observed", state["groups"])
     pending = {}
     for gid, group in sources.items():
-        if gid == accept:
-            continue
         prior = state.get("pending_pools", {}).get(gid, {})
+        link = state["groups"].get(gid, {})
+        old_platform = link.get("platform") or previous.get(gid, {}).get("settings", {}).get("platform")
+        if link and old_platform and old_platform != group["platform"]:
+            pending[gid] = {"name": group["name"], "reason": "protocol_changed",
+                            "platform": group["platform"], "previous_platform": old_platform,
+                            "message": "协议变更，旧连接已暂停。请用 adopt 指定同协议的本站号池。"}
+            continue
+        if gid == accept or (link.get("local_group") and not link.get("account_id") and not prior):
+            continue
         if prior.get("reason") == "deleted":
             pending[gid] = {**prior, "name": group["name"]}
             continue
@@ -1648,6 +1710,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
         accounts_by_id = {account["id"]: account for account in local.all("/api/v1/admin/accounts")}
         changed += stop_managed_pools(local, groups_by_id, accounts_by_id,
                                       state["groups"].keys() - keys.keys(), state_file, state, stopped_pools)
+    openai_default = read_selection_config(target, state).get("openai_passthrough_default", True)
     prepared = {}
     reference_groups = {group["id"]: group for group in price_snapshot["groups"]}
     unmapped_reference_models = []
@@ -1668,6 +1731,13 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
                     "price_mode": price_modes.get(gid, "manual")}
             state["groups"][gid] = link
             save_private(state_file, state)
+        link["platform"] = source["platform"]
+        if link.get("local_group"):
+            group = groups_by_id.get(link["group_id"])
+            if not group or group["platform"] != source["platform"]:
+                raise ValueError("本站目标组身份或协议已变化，请重新核对。")
+            prepared[gid] = (group, link, link["connection_name"], created)
+            continue
         link["price_mode"] = price_modes.get(gid, link.get("price_mode", "manual"))
         group = ensure_local_group(local, groups_by_id, name, source, link, state_file, state)
         unsupported_public_settings.extend(unsupported_public_group_settings(source, gid))
@@ -1677,7 +1747,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
         managed = {}
         for gid, link in state["groups"].items():
             group = groups_by_id.get(link["group_id"])
-            if group and group["name"] == managed_name(state["user_id"], gid):
+            if not link.get("local_group") and group and group["name"] == managed_name(state["user_id"], gid):
                 # Older managed groups can still be missing an identity after
                 # deselection. Repair the index without giving them a listing.
                 managed[group["id"]] = sources[gid] if gid in prepared else None
@@ -1697,7 +1767,8 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
         price_changed = False
         offered = [model["name"] for model in source["models"]]
         preferred = set((group.get("model_allowlist") or {}).get("models") or [])
-        pricing_plan, unmapped = reference_pricing_plan(reference_groups[gid], preferred)
+        pricing_plan, unmapped = reference_pricing_plan(
+            {"models": [row for row in reference_groups[gid]["models"] if row["name"] in offered]}, preferred)
         unmapped_reference_models.extend({"group_id": gid, "model": model} for model in unmapped)
         if link["price_mode"] == "follow_cuai_reference":
             quoted = {model["name"] for model in pricing_plan["models"]
@@ -1719,7 +1790,17 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
                 waiting_for_local_pricing.append({"group_id": gid, "models": pending})
         updates = {}
         stopped = False
-        if available:
+        # Only the original managed group belongs to the synchronizer. Additional
+        # native bindings keep their own prices, visibility and access policies.
+        bound = accounts_by_id.get(link["account_id"], {}).get("group_ids") or []
+        shared = []
+        for other_id in bound:
+            other = groups_by_id.get(other_id)
+            if other and other_id != group["id"] and other["platform"] == source["platform"]:
+                shared.extend(local_models(other, source))
+        if link.get("local_group"):
+            available = local_models(group, source)
+        elif available:
             desired = {"enabled": True, "models": available}
             if group.get("model_allowlist") != desired:
                 updates["model_allowlist"] = desired
@@ -1727,16 +1808,21 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
                 group = update_group_routing(local, group, updates)
                 groups_by_id[group["id"]] = group
         else:
-            stopped = stop_managed_pool(local, groups_by_id, accounts_by_id, gid, link, state_file, state,
-                                        clear_capabilities=False)
+            if shared:
+                stopped = stop_local(local, groups_by_id, "groups", link, "group_id",
+                                     "group_disabled_at", state_file, state)
+            else:
+                stopped = stop_managed_pool(local, groups_by_id, accounts_by_id, gid, link, state_file, state,
+                                            clear_capabilities=False)
             if stopped:
                 stopped_pools.add(gid)
             group = groups_by_id[group["id"]]
             waiting.append(gid)
         owner = {"user_id": state["user_id"], "group_id": gid}
+        connection_models = list(dict.fromkeys(available + shared))
         account, account_changed = ensure_local_account(
-            local, accounts_by_id, group, source, name, owner, available, key, link, state_file, state,
-            activate=bool(available),
+            local, accounts_by_id, group, source, name, owner, connection_models, key, link, state_file, state,
+            activate=bool(connection_models), openai_default=openai_default,
         )
         restored = bool(available and restore and account["status"] == "active")
         if restored:
@@ -1784,7 +1870,37 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             "last_success": state["last_success"], "real_model_call_verified": False}
 
 
-def synchronize(target, local=None, *, all_authorized=False, follow_new=False, accept=None, decline=None):
+def adopt_pool(target, local, state, source, group_id, confirm):
+    gid = source["id"]
+    groups = {g["id"]: g for g in local.all("/api/v1/admin/groups")}
+    group = groups.get(group_id)
+    if not group or group["platform"] != source["platform"] or not local_models(group, source):
+        raise ValueError("请选择同协议、已手填对应模型价卡且允许该模型的本站号池。")
+    if any(link["group_id"] == group_id for link in state["groups"].values()):
+        raise ValueError("目标号池已有托管映射。")
+    previous = state["groups"].get(gid)
+    accounts = {a["id"]: a for a in local.all("/api/v1/admin/accounts")}
+    name = managed_name(state["user_id"], gid) + "-local-" + str(group_id)
+    if any(a["name"] == name for a in accounts.values()):
+        raise ValueError("目标连接名称冲突，未接管任何已有账号。")
+    plan = {"pool_id": gid, "target_group_id": group_id, "platform": group["platform"],
+            "rate_multiplier": group["rate_multiplier"], "priced_models": local_models(group, source),
+            "old_group_id": previous and previous["group_id"], "confirmed": confirm}
+    if not confirm:
+        return plan
+    if previous:
+        stop_managed_pool(local, groups, accounts, gid, previous, target / STATE, state)
+        state.setdefault("retired_bindings", []).append({"pool_id": gid, "group_id": previous["group_id"],
+                                                          "account_id": previous["account_id"]})
+    state["groups"][gid] = {"group_id": group_id, "local_group": group["name"], "platform": group["platform"],
+                            "connection_name": name, "account_id": None, "price_mode": "manual"}
+    state["pending_pools"].pop(gid)
+    save_private(target / STATE, state)
+    return plan
+
+
+def synchronize(target, local=None, *, all_authorized=False, follow_new=False, accept=None, decline=None,
+                renew=None, adopt=None, confirm=False):
     if all_authorized and follow_new:
         raise ValueError("follow-all 和 follow-new 不能同时使用。")
     with (target / ".cuai-sync.lock").open("a") as lock:
@@ -1820,11 +1936,15 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False, a
                 excluded = sorted(visible - set(previous["enabled"]))
             selection = {"mode": "all_authorized", "excluded": excluded,
                          "price_modes": previous["price_modes"]}
+            if "openai_passthrough_default" in previous:
+                selection["openai_passthrough_default"] = previous["openai_passthrough_default"]
             save_private(target / SELECTION, selection)
         elif all_authorized:
             previous = read_selection_config(target, state or {"groups": {}})
             selection = {"mode": "all_authorized", "excluded": previous.get("excluded", []),
                          "price_modes": previous["price_modes"]}
+            if "openai_passthrough_default" in previous:
+                selection["openai_passthrough_default"] = previous["openai_passthrough_default"]
             save_private(target / SELECTION, selection)
         if state is not None:
             if selection is None:
@@ -1832,7 +1952,7 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False, a
             deselected = (state["groups"].keys() & set(selection["excluded"])
                           if selection.get("mode") == "all_authorized"
                           else state["groups"].keys() - set(selection["enabled"]))
-            if deselected:
+            if deselected and not adopt:
                 local = local or bound_local_client(target)
                 groups = {group["id"]: group for group in local.all("/api/v1/admin/groups")}
                 accounts = {account["id"]: account for account in local.all("/api/v1/admin/accounts")}
@@ -1861,7 +1981,27 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False, a
                 initial = selected
             elif follow_new:
                 initial = previous.get("enabled", [])
+        # Older installations may lack a saved platform. Use their native binding
+        # before reconciliation so a protocol change cannot reissue a wrong key.
+        if any(g in sources and not v.get("platform") for g, v in state["groups"].items()):
+            platforms = {g["id"]: g["platform"] for g in local.all("/api/v1/admin/groups")}
+            for link in state["groups"].values():
+                link.setdefault("platform", platforms.get(link["group_id"]))
         pending = pool_review(state, sources, selection, accept, initial)
+        if accept in pending and not adopt:
+            raise ValueError("协议已变化，请用 adopt 指定同协议目标号池。")
+        if adopt:
+            return adopt_pool(target, local, state, sources[accept], adopt, confirm)
+        if renew:
+            if state["pending_pools"][accept]["reason"] != "deleted":
+                raise ValueError("仅可续接已删除的托管 Key。")
+            auth = read_private_json(target / AUTHORIZATION)
+            if not positive_id(auth.get("id")):
+                raise ValueError("本站缺少有效安装授权编号。")
+            owner, route = owner_session(*renew)
+            receipt = owner.call("POST", f"{route}/{auth['id']}/pools/{accept}/renew", {})
+            if receipt.get("group_id") != accept or type(receipt.get("renewed")) is not bool:
+                raise RuntimeError("主站未确认单池续接。")
         for gid in pending:
             sources.pop(gid)
         local = local or bound_local_client(target)
@@ -1872,7 +2012,7 @@ def synchronize(target, local=None, *, all_authorized=False, follow_new=False, a
             unavailable = {}
             keys = active_keys(key_data, state["user_id"], sources, at, unavailable)
             for gid, reason in unavailable.items():
-                message = {"deleted": "托管 Key 已删除。接入需站主重新授权后再选 join，原 Key 不会复活。",
+                message = {"deleted": "托管 Key 已删除。站主可用 renew 单池重新授权，原 Key 不会复活。",
                            "expired": "托管 Key 已过期，请核对有效期或放弃接入。",
                            "inactive": "托管 Key 未启用，请核对状态或放弃接入。"}[reason]
                 pending[gid] = {"name": sources[gid]["name"], "reason": reason, "message": message}
@@ -2008,7 +2148,7 @@ def install_service(target, interval):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=["preflight", "connect", "authorize", "catalog", "usage", "local-login",
-                                      "once", "follow-all", "follow-new", "review", "join", "skip",
+                                      "once", "follow-all", "follow-new", "review", "join", "skip", "adopt", "renew",
                                       "watch", "install-service"])
     p.add_argument("--target", type=Path)
     p.add_argument("--local-url", help="anonymous preflight for an existing site URL")
@@ -2017,6 +2157,8 @@ def main():
     p.add_argument("--session-kind", choices=["browser", "native"])
     p.add_argument("--installation-name")
     p.add_argument("--pool-id")
+    p.add_argument("--local-group-id", type=int)
+    p.add_argument("--confirm", action="store_true")
     p.add_argument("--request-id")
     p.add_argument("--include-token-counts", action="store_true", help="include billed cache token counts in usage")
     p.add_argument("--page", type=int, default=1)
@@ -2032,14 +2174,20 @@ def main():
         p.error("--interval must be between 10 and 3600 seconds")
     if not 1 <= a.days <= 3650:
         p.error("--days must be between 1 and 3650")
-    if a.action not in {"connect", "authorize"} and (a.session_file or a.session_kind or a.installation_name):
-        p.error("session and installation options require connect or authorize")
+    if a.action == "adopt" and not positive_id(a.local_group_id):
+        p.error("adopt requires --local-group-id")
+    if a.action != "adopt" and (a.local_group_id is not None or a.confirm):
+        p.error("--local-group-id and --confirm are only for adopt")
+    if a.action not in {"connect", "authorize", "renew"} and (a.session_file or a.session_kind):
+        p.error("session options require connect, authorize or renew")
+    if a.installation_name and a.action not in {"connect", "authorize"}:
+        p.error("--installation-name requires connect or authorize")
     if a.local_session_file is not None and a.action != "local-login":
         p.error("--local-session-file requires local-login")
-    if a.action in {"usage", "join", "skip"} and not a.pool_id:
+    if a.action in {"usage", "join", "skip", "adopt", "renew"} and not a.pool_id:
         p.error(a.action + " requires --pool-id")
-    if a.pool_id and a.action not in {"usage", "join", "skip"}:
-        p.error("--pool-id requires usage, join or skip")
+    if a.pool_id and a.action not in {"usage", "join", "skip", "adopt", "renew"}:
+        p.error("--pool-id requires usage, join, skip, adopt or renew")
     if a.action != "usage" and (a.request_id or a.page != 1 or a.include_token_counts):
         p.error("--request-id, --page and --include-token-counts are only for usage")
     while True:
@@ -2061,6 +2209,12 @@ def main():
                           ("catalog_view", "last_success", "last_change_at", "last_changes", "pending_pools",
                            "waiting_for_local_activation", "waiting_for_local_pricing",
                            "unmapped_reference_models", "unpriced_reference_models")}
+            elif a.action == "renew":
+                result = synchronize(target, accept=a.pool_id, renew=(a.session_file, a.session_kind))
+            elif a.action == "adopt":
+                result = synchronize(target, accept=a.pool_id, adopt=a.local_group_id, confirm=a.confirm)
+                if a.confirm:
+                    result["sync"] = synchronize(target)
             elif a.action == "join":
                 result = synchronize(target, accept=a.pool_id)
             elif a.action == "skip":

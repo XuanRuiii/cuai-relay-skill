@@ -87,7 +87,7 @@ class ManagedPassthroughTests(unittest.TestCase):
         self.assertNotIn("api_protocol", account["credentials"])
         self.assertNotIn("protocol_rules", account["credentials"])
 
-    def test_existing_missing_flag_is_backfilled_and_other_extra_is_preserved(self):
+    def test_missing_openai_flag_and_other_extra_are_preserved(self):
         for platform in ("openai", "anthropic"):
             with self.subTest(platform=platform):
                 self.new_site(platform, "missing-" + platform)
@@ -97,7 +97,7 @@ class ManagedPassthroughTests(unittest.TestCase):
                 account["extra"].pop(field, None)
                 account["extra"]["operator_note"] = "keep"
                 self.run_sync()
-                self.assertIs(account["extra"].get(field), True)
+                self.assertIs(account["extra"].get(field), True if platform == "anthropic" else None)
                 self.assertEqual(account["extra"]["operator_note"], "keep")
                 self.assertEqual(account["status"], "inactive")
 
@@ -146,7 +146,7 @@ class ManagedPassthroughTests(unittest.TestCase):
         )
         self.local.writes.clear()
         self.run_sync()
-        self.assertIs(account["extra"].get("openai_passthrough"), True)
+        self.assertNotIn("openai_passthrough", account["extra"])
         self.assertEqual(account["status"], "inactive")
         self.assertTrue(all(payload.get("status") != "active" for _, _, payload in self.local.writes))
 
