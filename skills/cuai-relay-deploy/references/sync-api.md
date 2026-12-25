@@ -74,7 +74,7 @@ python3 scripts/sync.py adopt --target /opt/cuai-relay --pool-id svc_实际公�
 python3 scripts/sync.py adopt --target /opt/cuai-relay --pool-id svc_实际公开ID --local-group-id 具体数字 --confirm
 ```
 
-若公开报价只声明 `images`，生图使用 `/v1/images/generations`；同步了模型名不表示 `/v1/responses` 的主模型和生图工具可用。
+[同一把 GPT Key 聊天和生图](gpt-images.md)：生图走 `/v1/images/generations`。`once` 和 `review` 的 `gpt_images` 是上次成功同步时的分组配置，不能据此判断 Responses 托管工具可用。图片独立倍率仅初始化符合条件的新组，不从主站复制销售倍率。
 
 ### 新上线或删除号池没有出现在本站
 

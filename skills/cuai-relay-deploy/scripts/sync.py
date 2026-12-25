@@ -1294,14 +1294,26 @@ COMMIT;
     return set(json.loads(result.stdout))
 
 
+def gpt_image_models(source):
+    if source["platform"] != "openai":
+        return []
+    return [m["name"] for m in source["models"] if m["name"].lower().startswith("gpt-image-")]
+
+
 def ensure_local_group(local, groups_by_id, name, source, link, state_file, state):
     if link["group_id"] is None:
         group = next((item for item in groups_by_id.values() if item["name"] == name), None)
         if group is None:
-            group = local.call("POST", "/api/v1/admin/groups", {
+            payload = {
                 "name": name, "description": source["name"], "platform": source["platform"],
                 "rate_multiplier": 1, "subscription_type": "standard", "is_exclusive": True,
-            }, "relay-create-group-" + name)
+            }
+            # Initialize only. Existing sale multipliers always belong to the station owner.
+            if (source.get("allow_image_generation") and source.get("image_count_billing")
+                    and gpt_image_models(source)):
+                payload.update(allow_image_generation=True, image_count_billing=True,
+                               image_rate_independent=True, image_rate_multiplier=1)
+            group = local.call("POST", "/api/v1/admin/groups", payload, "relay-create-group-" + name)
         link["group_id"] = group["id"]
         groups_by_id[group["id"]] = group
         save_private(state_file, state)
@@ -1703,6 +1715,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     changed = 0
     waiting = []
     waiting_for_local_pricing = []
+    image_settings = []
     stopped_pools = set(pre_stopped)
     observed, changes = snapshot_changes(state, snapshot, price_snapshot, selected, stopped_pools)
     if state["groups"] or keys:
@@ -1830,6 +1843,21 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
             link.pop("group_disabled_at", None)
         if available and (group["status"] != "active" or account["status"] != "active"):
             waiting.append(gid)
+        images = gpt_image_models(source)
+        if images:
+            # Configuration readback only: no API keys, upstream details or inferred tool support.
+            image_settings.append({
+                "group_id": gid, "name": source["name"],
+                "models_in_local_group": [m for m in images if m in available],
+                "models_not_in_local_group": [m for m in images if m not in available],
+                "group_active": group["status"] == "active",
+                "account_active": account["status"] == "active",
+                "schedulable": account.get("schedulable"),
+                "allow_image_generation": group.get("allow_image_generation"),
+                "image_count_billing": group.get("image_count_billing"),
+                "image_rate_independent": group.get("image_rate_independent"),
+                "image_rate_multiplier": group.get("image_rate_multiplier"),
+            })
         changed += bool(created or price_changed or group["id"] in initialized
                         or updates or account_changed or restored or stopped)
     state["last_success"] = at.isoformat()
@@ -1843,6 +1871,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
         state["last_changes"] = changes
         state["last_change_at"] = state["last_success"]
     state["waiting_for_local_activation"] = sorted(waiting)
+    state["gpt_images"] = image_settings
     state["waiting_for_local_pricing"] = sorted(waiting_for_local_pricing, key=lambda item: item["group_id"])
     state["unmapped_reference_models"] = unmapped_reference_models
     state["unpriced_reference_models"] = [
@@ -1852,6 +1881,7 @@ def import_snapshot(target, snapshot, price_snapshot, local, at, state, selected
     ]
     save_private(state_file, state)
     return {"updated_groups": changed, "selected_groups": sorted(selected),
+            "gpt_images": image_settings,
             "catalog_view": state["catalog_view"],
             "pending_pools": state["pending_pools"],
             "unavailable_selected_groups": sorted(selected - keys.keys() - {
@@ -2208,7 +2238,7 @@ def main():
                 result = {field: state.get(field) for field in
                           ("catalog_view", "last_success", "last_change_at", "last_changes", "pending_pools",
                            "waiting_for_local_activation", "waiting_for_local_pricing",
-                           "unmapped_reference_models", "unpriced_reference_models")}
+                           "unmapped_reference_models", "unpriced_reference_models", "gpt_images")}
             elif a.action == "renew":
                 result = synchronize(target, accept=a.pool_id, renew=(a.session_file, a.session_kind))
             elif a.action == "adopt":

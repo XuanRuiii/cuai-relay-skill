@@ -1,6 +1,6 @@
 ---
 name: cuai-relay-deploy
-description: 部署或接入 CUAI 下游中转站，通过站主账号自动建 API Key，持续同步授权号池、模型和参考价，保留下游自主定价与启停。用于新站部署、自动同步或接入排故。
+description: 部署或接入 CUAI 下游中转站，通过站主账号自动建 API Key，持续同步授权号池、模型和参考价，保留下游自主定价与启停。用于新站部署、自动同步、配置同一把 GPT Key 聊天和生图、排查 Codex 生图接入。
 license: MIT
 ---
 
@@ -13,6 +13,12 @@ license: MIT
 同步范围必须同时满足：CUAI 已对外发布运营、当前启用、对该账号可见且允许使用。只读取主站 v2 发布目录；不得用主站管理员号池列表、内部连接或模型 Key 的模型清单补齐未发布池。`all_authorized` 指上述范围内的全部号池，不是主站全部内部号池。
 
 公开目录保持兼容；分组设置从 `/api/v2/relay/group-settings` 读取并按白名单同步：`long_context_pricing_enabled`、`allow_image_generation`、`image_count_billing`、`peak_enabled`、`peak_start`、`peak_end`、`peak_multiplier`、`subscription_type`。它们写入下游分组 PUT；`rate_multiplier`、`status` 和内部字段永不覆盖。`peak_timezone` 校验后报告为当前下游不支持，沿用下游全局时区。旧主站没有该接口时继续同步号池和价格。公开设置被移除时仅清理同步器此前写入的值。
+
+## 同一把 GPT Key 聊天和生图
+
+接入、升级或处理“Codex 说没有生图工具”时，按[原生分组与 Codex 验收指南](references/gpt-images.md)检查 `once` 和 `review` 的 `gpt_images`。对已明确开放图片且按张计费的 OpenAI 协议 GPT Image 池，v1.5.7 新建托管组采用原生图片独立倍率 1。已有组、自建组和站主的独立倍率由站主维护，不替站主改价。不得另发视觉 Key、自动接入别的池、复制供应商资料或强开透传。
+
+先确认客户同一把本站 Key 的 Images 调用，再区分 Codex 原生 Responses 工具和客户端 MCP。若要用独立图片线路，让客户在自己的 Codex 端选配指南中的工具。不能把模型上架、看到工具、HTTP 200 或纯文字当作出图；记录实际入口、有效图片、张数及两侧账单，未实测的明确标出。
 
 ## 号池变更提示
 

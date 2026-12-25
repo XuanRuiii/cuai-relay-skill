@@ -86,6 +86,54 @@ class ReferencePriceTests(unittest.TestCase):
         return sync.import_snapshot(self.target, self.catalog, prices, self.local, self.at,
                                     state, selected, sources, keys, modes)
 
+    def test_same_connection_images_pricing_and_owner_override(self):
+        models = ["gpt-text", "gpt-image-2"]
+        self.catalog["groups"][0] = public_pool(models=models, allow_image_generation=True,
+                                               image_count_billing=True)
+        self.prices = reference_prices(self.catalog)
+        text, image = self.prices["groups"][0]["models"]
+        text["reference_price"] = TOKEN_PRICE
+        image["reference_price"] = {"currency": "CNY", "billing_mode": "image",
+                                    "price_unit": "image", "default_request_price": .01}
+        result = self.run_sync()
+        group, = self.local.groups
+        account, = self.local.accounts
+        self.assertEqual(account["extra"]["cuai_models"], models)
+        self.assertEqual(group["model_allowlist"]["models"], models)
+        self.assertTrue(group["image_rate_independent"])
+        self.assertEqual(group["image_rate_multiplier"], 1)
+        self.assertEqual(group["model_pricing"][1]["per_request_price"], .01)
+        self.assertFalse(result["gpt_images"][0]["group_active"])
+        self.assertNotIn(MODEL_KEY, json.dumps(result))
+        group.update(status="active", rate_multiplier=2, image_rate_multiplier=1.5)
+        self.local.writes.clear()
+        report, = self.run_sync()["gpt_images"]
+        self.assertEqual(self.local.writes, [])
+        self.assertEqual(report["models_in_local_group"], models[1:])
+        self.assertEqual(report["image_rate_multiplier"], 1.5)
+        self.assertTrue(report["group_active"])
+        self.assertEqual(sync.read_sync_state(self.target)["gpt_images"], [report])
+        self.select("manual")
+        group["model_pricing"].pop()
+        group["image_rate_independent"] = False
+        report, = self.run_sync()["gpt_images"]
+        self.assertFalse(report["image_rate_independent"])
+        self.assertEqual(report["models_not_in_local_group"], models[1:])
+        self.assertEqual(group["model_allowlist"]["models"], models[:1])
+        self.assertEqual(account["extra"]["cuai_models"], models[:1])
+        self.catalog["groups"][0]["models"].pop()
+        self.prices = reference_prices(self.catalog)
+        self.assertEqual(self.run_sync()["gpt_images"], [])
+
+    def test_no_image_pricing_default_from_names_or_input_modality(self):
+        self.catalog["groups"][0] = public_pool(models=["gpt-image-2"], allow_image_generation=False,
+                                               image_count_billing=False)
+        self.prices = reference_prices(self.catalog)
+        report, = self.run_sync()["gpt_images"]
+        self.assertFalse(report["allow_image_generation"])
+        self.assertIsNone(report["image_rate_independent"])
+        self.assertFalse(report["models_in_local_group"])
+
     def test_claude_native_aliases_merge_and_conflict_without_touching_gpt(self):
         names = ["claude-sonnet-4.6", "claude-sonnet-4-6", "gpt-6.3", "gpt-6-3"]
         self.catalog["groups"][0] = public_pool(models=names, platform="anthropic")

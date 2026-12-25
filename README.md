@@ -2,7 +2,9 @@
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
-**Skill v1.5.6** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+**Skill v1.5.7** 配套 **CUAI 专用 Sub2API 运行包 2.3.0-cny1**，新站直接使用人民币账本。运行包包含后端、用户站点和原生管理后台，通过 Docker Compose 配套启动 PostgreSQL 和 Redis。模型连接统一指向 CUAI 公开网关。
+
+v1.5.7 支持[同一把 GPT Key 聊天和生图](skills/cuai-relay-deploy/references/gpt-images.md)。对已公开生图和按张计费的 GPT Image 池，新建托管组默认启用原生图片独立倍率 1；已有组保留站主定价。`once` 和 `review` 的 `gpt_images` 列出各池本地模型和开关。Codex 自然语言出图可按指南选配客户端 MCP；同步目录本身不会让文本模型自动画图。
 
 v1.5.6 支持在 Sub2API 账号管理中保留原绑定并多选同协议自建组，一把托管 Key 可以服务多个组。每组可独立手填三位小数价格。旧 OpenAI 账号不再补开透传。已删除 Key 支持站主单池续接，协议变化需确认同协议目标。详见[操作说明](skills/cuai-relay-deploy/references/sync-api.md#号池待确认)。
 
@@ -50,7 +52,7 @@ CUAI 端使用站主本人的用户授权接口，自动发现池，确认后创
 先在使用 Codex 的环境安装 Skill：
 
 ```sh
-gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.6 --agent codex --scope user
+gh skill install XuanRuiii/cuai-relay-skill cuai-relay-deploy@v1.5.7 --agent codex --scope user
 ```
 
 再在部署主机运行，将 `<skill-dir>` 换成 Skill 目录：
