@@ -1,4 +1,8 @@
-# CUAI × Sub2API 下游中转站
+# CUAI × Sub2API 自建站 · 使用自己的服务器
+
+**本仓库只用于自建。** 已有 Linux 服务器，请使用 `cuai-relay-deploy`，从[新站安装](#新站安装)开始。下文的“托管 Key”指自动同步的模型连接，不包含服务器托管。
+
+**需要使用 CUAI 服务器？** 请到 [CUAI 下游建站](https://cuai.de5.net/downstream) 选择「CUAI 托管」，通过售后微信联系并添加 CUAI 站长，取得同意后使用独立的[托管版 `cuai-hosted`](https://github.com/XuanRuiii/cuai-hosted-skill) 申请。无需安装自建版。
 
 通过自己的 CUAI 账号，把可用号池自动接入自己的 Sub2API 中转站。CUAI 负责网关转发；下游站主自己决定售价、倍率和启停。
 
